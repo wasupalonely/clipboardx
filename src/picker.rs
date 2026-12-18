@@ -5,6 +5,7 @@ pub(crate) mod state;
 
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -37,7 +38,7 @@ pub fn run() -> ExitCode {
 
     let mut state = PickerState::new(entries);
     let chosen_id = match ratatui::run(|terminal| {
-        let mut thumbnails = ThumbnailCache::new(paths::images_dir());
+        let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
         event_loop(terminal, &mut state, &mut thumbnails)
     }) {
         Ok(chosen_id) => chosen_id,
@@ -84,6 +85,8 @@ fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Returns the chosen entry id, or `None` if the user quit.
+const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     state: &mut PickerState,
@@ -91,11 +94,15 @@ fn event_loop(
 ) -> io::Result<Option<String>> {
     loop {
         // Outside `draw`: the query writes escape codes and reads the reply from stdin.
-        if thumbnails.needs_graphics() && state.selected_image_id().is_some() {
+        if thumbnails.needs_graphics() && state.selected_image_entry_id().is_some() {
             thumbnails.set_graphics(detect_graphics());
         }
         terminal.draw(|frame| render(frame, state, thumbnails))?;
 
+        // Wake up every second even without input, so secret countdowns keep ticking.
+        if !event::poll(REDRAW_INTERVAL)? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };

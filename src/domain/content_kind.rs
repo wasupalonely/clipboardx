@@ -16,6 +16,9 @@ pub(crate) enum ContentKind {
     Code,
     /// Never returned by `classify`: images are known from how they were captured.
     Image,
+    /// Never returned by `classify`: secrets are decided by the recorder, and their
+    /// text never leaves the daemon.
+    Secret,
 }
 
 impl ContentKind {
@@ -31,6 +34,8 @@ impl ContentKind {
             // U+1F4F7 is double width on its own; emoji that need U+FE0F to become
             // wide render as one column in many terminals and break the alignment.
             Self::Image => "📷",
+            // U+1F511 is double width without a variation selector, like the camera.
+            Self::Secret => "🔑",
         }
     }
 
@@ -43,6 +48,7 @@ impl ContentKind {
             Self::Path => "path",
             Self::Code => "code",
             Self::Image => "image",
+            Self::Secret => "secret",
         }
     }
 }
@@ -294,6 +300,7 @@ mod tests {
             ContentKind::Path,
             ContentKind::Code,
             ContentKind::Image,
+            ContentKind::Secret,
         ] {
             assert!(!kind.icon().is_empty());
             assert!(!kind.label().is_empty());
@@ -305,5 +312,12 @@ mod tests {
         assert_eq!(ContentKind::Image.icon(), "📷");
         assert!(!ContentKind::Image.icon().contains('\u{FE0F}'));
         assert_eq!(ContentKind::Image.label(), "image");
+    }
+
+    #[test]
+    fn secret_kind_has_key_icon_without_variation_selector() {
+        assert_eq!(ContentKind::Secret.icon(), "\u{1F511}");
+        assert!(!ContentKind::Secret.icon().contains('\u{FE0F}'));
+        assert_eq!(ContentKind::Secret.label(), "secret");
     }
 }

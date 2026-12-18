@@ -5,7 +5,9 @@ A fast, private clipboard history for Linux (X11), written in Rust.
 - Records every text and image you copy, deduplicated, newest first.
 - Fuzzy search: typing `jsnfmt` finds `json format`.
 - Detects the type of each entry and shows an icon: 📝 text, 📦 JSON, 🔗 URL, 🎨 color
-  (with a swatch), 📁 path, 💻 code, 📷 image.
+  (with a swatch), 📁 path, 💻 code, 📷 image, 🔑 secret.
+- Secrets (API keys, tokens, private keys, password manager copies) stay only in memory
+  and expire after 30 seconds.
 - History survives restarts, stored in a database only your user can read.
 
 ## Usage
@@ -58,20 +60,72 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 | `history.max_entry_size_kb` | 1024 | 1 – 10240 |
 | `history.max_image_size_kb` | 5120 | 1 – 51200 |
 | `daemon.watch_interval_ms` | 100 | 50 – 2000 |
+| `secrets.ttl_seconds` | 30 | 5 – 600 |
 
 Values outside the allowed range are adjusted to the nearest limit with a warning.
 A misspelled setting stops the daemon with an error pointing at the line.
+
+## Secrets
+
+Some copies are treated as secrets:
+
+- **Token patterns** found anywhere in the copied text: AWS access key ids
+  (`AKIA…`/`ASIA…`), PEM private keys (`-----BEGIN … PRIVATE KEY-----`), JWTs, GitHub
+  tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), Slack tokens
+  (`xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-`) and `sk-…` API keys.
+- **Password manager hint**: KeePassXC and other password managers mark what they copy
+  with the clipboard target `x-kde-passwordManagerHint: secret`; clipboardx honors it.
+
+A secret is never written to disk: it lives only in the daemon's memory, and if the same
+text was stored earlier it is deleted from the database. The daemon log and the picker
+only show a mask (`•••••••• secret`) and the time left. After `secrets.ttl_seconds`
+(default 30) the secret is removed from the history, and if the clipboard still holds it
+the clipboard is cleared. Copying it again, including from the picker, restarts its time.
 
 ## Files
 
 | Path | Contents |
 |---|---|
 | `~/.config/clipboardx/config.toml` | Settings |
-| `~/.local/share/clipboardx/history.db` | History (permissions `0600`) |
-| `~/.local/share/clipboardx/images/` | Copied images as PNG plus 256 px thumbnails (directory `0700`, files `0600`); removed with their entry |
+| `~/.local/share/clipboardx/history.db` | Encrypted history (permissions `0600`) |
+| `~/.local/share/clipboardx/images/` | Copied images and 256 px thumbnails, encrypted (directory `0700`, files `0600`); removed with their entry |
 | `$XDG_RUNTIME_DIR/clipboardx/daemon.sock` | Daemon socket (permissions `0600`) |
+
+## Encryption
+
+The history is encrypted at rest with XChaCha20-Poly1305 and a random 256-bit key.
+
+**What is encrypted:** the text of every entry, and both files of every image (the full
+PNG and its thumbnail). Image files are named after a keyed hash, and the database stores
+a keyed hash instead of a plain fingerprint, so neither reveals what you copied.
+
+**What is not encrypted (metadata):** whether an entry is text or an image, when it was
+copied, the order of the entries, and an image's width, height and file size.
+
+**Where the key lives:** in your system keyring (Secret Service: GNOME Keyring, shown in
+the "Passwords and Keys" / "Contraseñas y claves" app) under the service `clipboardx`,
+account `history-encryption-key`. It is never written to a file. The daemon creates it
+the first time it starts and checks that the keyring really kept it before using it.
+The picker never needs the key: it asks the daemon for thumbnails over the socket.
+
+**Upgrading:** a history from an older clipboardx is encrypted automatically the first
+time the new daemon starts. If anything fails during that step the old history is left
+exactly as it was. The old unencrypted files are deleted, not overwritten, so their
+bytes can remain in free disk space until the filesystem reuses it (full-disk encryption
+covers that case).
+
+**If the keyring is unavailable** (not running, or locked and not unlocked) the daemon
+refuses to start and says so; it never falls back to an unencrypted history.
+
+**If the key is deleted** from the keyring, the history cannot be read anymore and the
+daemon refuses to start instead of creating a new key over it. To start over, stop the
+daemon and delete the history directory (`~/.local/share/clipboardx/`); a new key is used
+from then on.
 
 ## Privacy
 
-The history is stored in plain text, readable only by your user. Avoid copying passwords
-while the daemon runs; secret detection and encryption are planned.
+The history is readable only by your user and encrypted at rest (see
+[Encryption](#encryption)); while the daemon runs, it is decrypted in its memory. Secrets
+are never stored (see [Secrets](#secrets)), but a password without a recognizable shape
+copied from a program that does not set the password manager hint is recorded like any
+other text.

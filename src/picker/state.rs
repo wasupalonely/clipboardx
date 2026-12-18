@@ -1,6 +1,8 @@
 //! Picker logic without any terminal code: query, fuzzy filtering, selection and keys.
 //! Keeping it pure makes every behavior testable without drawing a screen.
 
+use std::time::Instant;
+
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -28,6 +30,8 @@ pub(crate) struct PickerState {
     matches: Vec<usize>,
     selected: usize,
     matcher: Matcher,
+    /// When the entries arrived; secrets' time left is counted from here.
+    listed_at: Instant,
 }
 
 impl PickerState {
@@ -39,6 +43,7 @@ impl PickerState {
             matches: Vec::new(),
             selected: 0,
             matcher: Matcher::new(Config::DEFAULT),
+            listed_at: Instant::now(),
         };
         state.refilter();
         state
@@ -71,13 +76,27 @@ impl PickerState {
         self.entries.get(entry_index)
     }
 
-    /// Image file id of the highlighted entry, when it is an image.
-    pub fn selected_image_id(&self) -> Option<&str> {
+    /// Wire id of the highlighted entry when it is an image, to ask the daemon for
+    /// its thumbnail.
+    pub fn selected_image_entry_id(&self) -> Option<&str> {
         let entry = self.selected_entry()?;
         if entry.kind != ContentKind::Image {
             return None;
         }
-        entry.image_id.as_deref()
+        Some(entry.id.as_str())
+    }
+
+    /// Whole seconds left before the secret `entry` expires, `elapsed_ms` after the
+    /// list was received; `None` for entries that never expire.
+    pub fn secret_seconds_left(&self, entry: &WireEntry, elapsed_ms: u64) -> Option<u64> {
+        let expires_in_ms = entry.expires_in_ms?;
+        // Rounded up so the countdown shows "1 s" until the very end, never "0 s" early.
+        Some(expires_in_ms.saturating_sub(elapsed_ms).div_ceil(1_000))
+    }
+
+    /// Milliseconds since the entries arrived from the daemon.
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.listed_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
@@ -172,6 +191,7 @@ mod tests {
             copied_at_ms: 0,
             kind: crate::domain::content_kind::classify(content),
             image_id: None,
+            expires_in_ms: None,
         }
     }
 
@@ -183,6 +203,7 @@ mod tests {
             copied_at_ms: 0,
             kind: crate::domain::content_kind::ContentKind::Image,
             image_id: Some(image_id.into()),
+            expires_in_ms: None,
         }
     }
 
@@ -386,13 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn selected_image_id_is_only_set_for_image_entries() {
+    fn selected_image_entry_id_is_only_set_for_image_entries() {
         let mut state = PickerState::new(vec![image_entry("pixels"), entry("text")]);
 
-        assert_eq!(state.selected_image_id(), Some("pixels"));
+        assert_eq!(state.selected_image_entry_id(), Some("wire-pixels"));
 
         press(&mut state, KeyCode::Down);
-        assert_eq!(state.selected_image_id(), None);
+        assert_eq!(state.selected_image_entry_id(), None);
     }
 
     #[test]
@@ -406,5 +427,43 @@ mod tests {
             press(&mut state, KeyCode::Enter),
             PickerAction::Choose("wire-pixels".into())
         );
+    }
+
+    fn secret_entry(secret: &str) -> WireEntry {
+        let copied_at = std::time::SystemTime::UNIX_EPOCH;
+        let history_entry = crate::domain::history::ClipboardEntry {
+            content: secret.into(),
+            copied_at,
+            expires_at: Some(copied_at + std::time::Duration::from_secs(30)),
+        };
+        crate::ipc::protocol::wire_entry(&history_entry, copied_at)
+    }
+
+    #[test]
+    fn secrets_are_searchable_only_by_their_mask_and_chosen_by_id() {
+        let mut state = PickerState::new(vec![secret_entry("hunter2"), entry("notes")]);
+
+        type_text(&mut state, "hunter");
+        assert_eq!(state.match_count(), 0);
+
+        press_ctrl(&mut state, 'u');
+        type_text(&mut state, "secret");
+        assert_eq!(state.match_count(), 1);
+        assert_eq!(
+            press(&mut state, KeyCode::Enter),
+            PickerAction::Choose(entry_id("hunter2"))
+        );
+    }
+
+    #[test]
+    fn secret_time_left_counts_down_from_when_the_list_arrived() {
+        let state = PickerState::new(vec![secret_entry("hunter2"), entry("notes")]);
+        let secret = state.visible().next().unwrap();
+        let notes = state.visible().nth(1).unwrap();
+
+        assert_eq!(state.secret_seconds_left(secret, 0), Some(30));
+        assert_eq!(state.secret_seconds_left(secret, 12_300), Some(18));
+        assert_eq!(state.secret_seconds_left(secret, 31_000), Some(0));
+        assert_eq!(state.secret_seconds_left(notes, 0), None);
     }
 }
