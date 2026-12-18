@@ -157,10 +157,11 @@ impl PickerState {
         &self.keys
     }
 
-    /// Configured bindings come first; any other printable character (without Ctrl)
-    /// types into the search, and Backspace deletes from it.
+    /// Configured bindings come first (see `PickerKeys::command_for_pressed`); any other
+    /// printable character (without Ctrl) types into the search, and Backspace deletes
+    /// from it.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
-        let command = binding_of(key).and_then(|binding| self.keys.command_for(&binding));
+        let command = binding_of(key).and_then(|binding| self.keys.command_for_pressed(&binding));
         if let Some(command) = command {
             return self.run(command);
         }
@@ -448,6 +449,73 @@ mod tests {
 
         state.select(7);
         assert_eq!(state.selected_entry().unwrap().preview, "third");
+    }
+
+    #[test]
+    fn default_keys_still_work_with_extra_modifiers_held() {
+        // Before keys were configurable, modifiers other than Alt on Enter (and any on
+        // the arrows and Esc) were ignored: Shift is often still held after typing.
+        let mut state = picker(&["first", "second"]);
+        let with = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert_eq!(
+            state.handle_key(with(KeyCode::Down, KeyModifiers::SHIFT)),
+            PickerAction::Continue
+        );
+        assert_eq!(state.selected_entry().unwrap().preview, "second");
+        state.handle_key(with(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(state.selected_entry().unwrap().preview, "first");
+        state.handle_key(with(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(state.selected_entry().unwrap().preview, "second");
+
+        assert_eq!(
+            state.handle_key(with(KeyCode::Enter, KeyModifiers::SHIFT)),
+            pasted(entry_id("second"))
+        );
+        assert_eq!(
+            state.handle_key(with(KeyCode::Enter, KeyModifiers::CONTROL)),
+            pasted(entry_id("second"))
+        );
+        assert_eq!(
+            state.handle_key(with(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            PickerAction::Choose {
+                id: entry_id("second"),
+                paste: false
+            }
+        );
+        assert_eq!(
+            state.handle_key(with(KeyCode::Esc, KeyModifiers::SHIFT)),
+            PickerAction::Quit
+        );
+    }
+
+    #[test]
+    fn an_exact_binding_beats_the_one_without_extra_modifiers() {
+        let keys = custom_keys(&[(PickerCommand::CopyOnly, &["Ctrl+Enter"])]);
+        let mut state = PickerState::with_keys(["first"].map(entry).to_vec(), keys);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            PickerAction::Choose {
+                id: entry_id("first"),
+                paste: false
+            }
+        );
+    }
+
+    #[test]
+    fn uppercase_letters_still_type_with_shift_held() {
+        let mut state = picker(&["Abc"]);
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+
+        assert_eq!(state.query(), "A");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Turns `[appearance]` into egui colors, text sizes and fonts.
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -104,8 +105,15 @@ fn load_font(setting: &str) -> Result<Vec<u8>, String> {
         }
         FontSource::Family(family) => find_family(&family)?,
     };
-    std::fs::read(&path)
-        .map_err(|read_error| format!("cannot read font file {}: {read_error}", path.display()))
+    let bytes = std::fs::read(&path)
+        .map_err(|read_error| format!("cannot read font file {}: {read_error}", path.display()))?;
+    if !egui_accepts_font(bytes.clone()) {
+        return Err(format!(
+            "{} is not a TrueType or OpenType font",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Asks fontconfig where the family's regular face is.
@@ -118,6 +126,36 @@ fn find_family(family: &str) -> Result<PathBuf, String> {
             format!("cannot look up font `{family}` (is fontconfig installed?): {run_error}")
         })?;
     fontconfig_match(family, &String::from_utf8_lossy(&answer.stdout))
+}
+
+/// egui only parses font bytes on the first frame, and panics if it cannot; trying
+/// them on a throwaway context first turns that into a notice. The check runs egui's
+/// own parser, so whatever passes here also loads in the window.
+pub(crate) fn egui_accepts_font(bytes: Vec<u8>) -> bool {
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert(USER_FONT.into(), Arc::new(FontData::from_owned(bytes)));
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, USER_FONT.into());
+    let probe = egui::Context::default();
+    probe.set_fonts(fonts);
+    // Silences the panic message: a rejected font is reported as a notice instead.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let accepted = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut output = probe.run_ui(egui::RawInput::default(), |ui| {
+            ui.label("Ab");
+        });
+        // Nothing renders this frame; egui insists unused texture updates are cleared.
+        output.textures_delta.clear();
+    }))
+    .is_ok();
+    std::panic::set_hook(previous_hook);
+    accepted
 }
 
 #[cfg(test)]
@@ -172,6 +210,19 @@ mod tests {
         assert_eq!(styles[&TextStyle::Monospace].size, 20.0);
         assert_eq!(styles[&TextStyle::Small].size, 16.0);
         assert_eq!(styles[&TextStyle::Heading].size, 24.0);
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_font_are_refused_before_egui_sees_them() {
+        assert!(!egui_accepts_font(b"not a font at all".to_vec()));
+    }
+
+    #[test]
+    fn a_real_font_is_accepted() {
+        let built_in = FontDefinitions::default();
+        let (_, data) = built_in.font_data.iter().next().unwrap();
+
+        assert!(egui_accepts_font(data.font.as_ref().as_ref().to_vec()));
     }
 
     #[test]

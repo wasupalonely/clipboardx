@@ -325,6 +325,32 @@ impl PickerKeys {
             .map(|(_, command)| *command)
     }
 
+    /// The command for a key as it was pressed. A binding with exactly these modifiers
+    /// wins; otherwise extra modifiers are let go, Shift first, so `Shift+Enter` still
+    /// pastes and `Ctrl+Alt+Enter` still copies with the default keys. Letters and
+    /// digits never fall back to a plain binding: those cannot be bound.
+    pub fn command_for_pressed(&self, pressed: &KeyBinding) -> Option<PickerCommand> {
+        // (drop Shift, drop Ctrl, drop Alt), from the most specific match to the least.
+        const RELAXATIONS: [(bool, bool, bool); 5] = [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+        ];
+        RELAXATIONS
+            .iter()
+            .find_map(|&(drop_shift, drop_ctrl, drop_alt)| {
+                let modifiers = Modifiers {
+                    shift: pressed.modifiers.shift && !drop_shift,
+                    ctrl: pressed.modifiers.ctrl && !drop_ctrl,
+                    alt: pressed.modifiers.alt && !drop_alt,
+                    super_key: pressed.modifiers.super_key,
+                };
+                self.command_for(&KeyBinding::new(modifiers, pressed.key))
+            })
+    }
+
     /// The first binding of `command`, for help lines; `None` when it has none.
     pub fn first_binding(&self, command: PickerCommand) -> Option<KeyBinding> {
         self.bindings
