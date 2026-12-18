@@ -232,6 +232,7 @@ fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
     Ok(ClipboardEntry {
         content: entry_content,
         copied_at: from_unix_millis(row.get(2)?),
+        expires_at: None,
     })
 }
 
@@ -294,6 +295,15 @@ impl HistoryStore for SqliteStore {
         transaction.commit()?;
         Ok(Trimmed { removed, image_ids })
     }
+
+    fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), StoreError> {
+        // `secure_delete` (set in `open`) zeroes the freed row, so the text does not linger.
+        self.connection.execute(
+            "DELETE FROM entries WHERE content_hash = ?1",
+            [content_hash.as_slice()],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -320,6 +330,7 @@ mod tests {
         ClipboardEntry {
             content: content.into(),
             copied_at: UNIX_EPOCH + Duration::from_millis(millis),
+            expires_at: None,
         }
     }
 
@@ -332,6 +343,7 @@ mod tests {
                 png_bytes: 4_242,
             }),
             copied_at: UNIX_EPOCH + Duration::from_millis(millis),
+            expires_at: None,
         }
     }
 
@@ -699,6 +711,32 @@ mod tests {
         assert!(
             !leaked,
             "trimmed content is still readable in the database file"
+        );
+    }
+
+    #[test]
+    fn delete_removes_only_the_matching_entry_and_leaves_no_trace_in_the_file() {
+        let db = test_db();
+        let secret = "SECRET-MARKER-delete-4b1e";
+        {
+            let mut store = SqliteStore::open(&db.path).unwrap();
+            store.save(&entry_at(secret, 1)).unwrap();
+            store.save(&entry_at("harmless", 2)).unwrap();
+
+            store.delete(&EntryContent::from(secret).hash()).unwrap();
+            // Deleting something that is not stored is not an error.
+            store.delete(&EntryContent::from("absent").hash()).unwrap();
+
+            assert_eq!(contents(&store.load_recent(10).unwrap()), vec!["harmless"]);
+        }
+
+        let file_bytes = fs::read(&db.path).unwrap();
+        let leaked = file_bytes
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes());
+        assert!(
+            !leaked,
+            "deleted content is still readable in the database file"
         );
     }
 }

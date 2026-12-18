@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -19,12 +20,14 @@ pub(crate) const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
 pub(crate) const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
 pub(crate) const MAX_IMAGE_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=51_200;
 pub(crate) const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
+pub(crate) const SECRET_TTL_SECONDS_RANGE: RangeInclusive<u64> = 5..=600;
 
 const DEFAULT_MAX_ENTRIES: u64 = 100;
 const DEFAULT_MAX_ENTRY_SIZE_KB: u64 = 1_024;
 // Screenshots routinely exceed the 1 MB text default, so images get their own limit.
 const DEFAULT_MAX_IMAGE_SIZE_KB: u64 = 5_120;
 const DEFAULT_WATCH_INTERVAL_MS: u64 = 100;
+const DEFAULT_SECRET_TTL_SECONDS: u64 = 30;
 
 /// Validated settings, always inside their allowed ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub(crate) struct Config {
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
     pub watch_interval_ms: u64,
+    /// How long a detected secret stays in the history before it is forgotten.
+    pub secret_ttl: Duration,
 }
 
 /// A setting the user asked for that had to be adjusted to fit its limits.
@@ -117,6 +122,7 @@ impl std::error::Error for ConfigError {
 struct RawConfig {
     history: RawHistory,
     daemon: RawDaemon,
+    secrets: RawSecrets,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +157,20 @@ impl Default for RawDaemon {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawSecrets {
+    ttl_seconds: u64,
+}
+
+impl Default for RawSecrets {
+    fn default() -> Self {
+        Self {
+            ttl_seconds: DEFAULT_SECRET_TTL_SECONDS,
+        }
+    }
+}
+
 /// Parses config text, applying defaults for missing keys and clamping out-of-range values.
 pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
     let raw: RawConfig = toml::from_str(toml_text)?;
@@ -181,11 +201,19 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
         &mut warnings,
     );
 
+    let secret_ttl_seconds = clamp_setting(
+        "secrets.ttl_seconds",
+        raw.secrets.ttl_seconds,
+        SECRET_TTL_SECONDS_RANGE,
+        &mut warnings,
+    );
+
     let config = Config {
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
         max_image_bytes: to_usize(max_image_size_kb * 1_024),
         watch_interval_ms,
+        secret_ttl: Duration::from_secs(secret_ttl_seconds),
     };
     Ok(LoadedConfig { config, warnings })
 }
@@ -274,6 +302,7 @@ mod tests {
             max_entry_bytes: 1_024 * 1_024,
             max_image_bytes: 5_120 * 1_024,
             watch_interval_ms: 100,
+            secret_ttl: Duration::from_secs(30),
         }
     }
 
@@ -297,6 +326,31 @@ mod tests {
         );
         assert_eq!(too_small.config.max_image_bytes, 1_024);
         assert_eq!(too_small.warnings.len(), 1);
+    }
+
+    #[test]
+    fn secret_ttl_inside_range_is_used_as_given() {
+        let loaded = parse("[secrets]\nttl_seconds = 90\n").unwrap();
+
+        assert_eq!(loaded.config.secret_ttl, Duration::from_secs(90));
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn secret_ttl_outside_range_is_clamped_with_warning() {
+        let too_long = parse("[secrets]\nttl_seconds = 3600\n").unwrap();
+        let too_short = parse("[secrets]\nttl_seconds = 1\n").unwrap();
+
+        assert_eq!(too_long.config.secret_ttl, Duration::from_secs(600));
+        assert_eq!(
+            too_long.warnings[0].to_string(),
+            "secrets.ttl_seconds = 3600 is above the maximum; using 600"
+        );
+        assert_eq!(too_short.config.secret_ttl, Duration::from_secs(5));
+        assert_eq!(
+            too_short.warnings[0].to_string(),
+            "secrets.ttl_seconds = 1 is below the minimum; using 5"
+        );
     }
 
     #[test]
@@ -329,6 +383,7 @@ mod tests {
                 max_entry_bytes: 64 * 1_024,
                 max_image_bytes: 5_120 * 1_024,
                 watch_interval_ms: 250,
+                secret_ttl: Duration::from_secs(30),
             }
         );
         assert!(loaded.warnings.is_empty());

@@ -1,13 +1,16 @@
 //! The long-running daemon: records every clipboard change and serves clients.
 //!
-//! Two threads share the history:
+//! Three threads share the history:
 //! - the main thread runs the X11 clipboard watcher and records new values;
-//! - a socket thread answers clients (list entries, copy one back to the clipboard).
+//! - a socket thread answers clients (list entries, copy one back to the clipboard);
+//! - an expiry thread forgets secrets when their time is up.
 //!
 //! On X11 the program that sets the clipboard must stay alive to serve pastes,
 //! which is why copying goes through the daemon instead of the short-lived picker.
 
 mod backend;
+mod expiry;
+mod password_hint;
 mod watcher;
 
 use std::path::Path;
@@ -18,6 +21,7 @@ use arboard::Clipboard;
 use clipboard_master::Master;
 
 use self::backend::HistoryBackend;
+use self::password_hint::PasswordHintProbe;
 use self::watcher::ClipboardWatcher;
 use crate::config::{self, Config};
 use crate::domain::history::SizeLimits;
@@ -64,8 +68,9 @@ fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, S
         max_text_bytes: config.max_entry_bytes,
         max_image_bytes: config.max_image_bytes,
     };
-    let (recorder, removed) = Recorder::open(store, images, config.max_entries, limits)
+    let (mut recorder, removed) = Recorder::open(store, images, config.max_entries, limits)
         .map_err(|recorder_error| recorder_error.to_string())?;
+    recorder.set_secret_ttl(config.secret_ttl);
 
     println!(
         "clipboardx: history {} ({} entries restored)",
@@ -87,6 +92,20 @@ fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, S
         }
     }
     Ok(recorder)
+}
+
+/// The hint is an extra signal; without it secrets are still found by their patterns.
+fn connect_hint_probe() -> Option<PasswordHintProbe> {
+    match PasswordHintProbe::connect() {
+        Ok(probe) => Some(probe),
+        Err(connect_error) => {
+            eprintln!(
+                "[ warn ] cannot query the password manager hint ({connect_error}); \
+                 relying on secret patterns only"
+            );
+            None
+        }
+    }
 }
 
 fn bind_socket() -> Result<SocketServer, String> {
@@ -114,16 +133,24 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
         images_dir,
         clipboard: Mutex::new(open_clipboard("serving copies")?),
     };
+    let expiry_clipboard = open_clipboard("expiring secrets")?;
+    let expiry_recorder = Arc::clone(&recorder);
     let watcher = ClipboardWatcher {
         clipboard: open_clipboard("watching")?,
         recorder,
         config,
+        hint_probe: connect_hint_probe(),
+        hint_failure_reported: false,
     };
 
     std::thread::Builder::new()
         .name("clipboardx-socket".into())
         .spawn(move || server.run(&backend))
         .map_err(|spawn_error| format!("cannot start socket thread: {spawn_error}"))?;
+    std::thread::Builder::new()
+        .name("clipboardx-expiry".into())
+        .spawn(move || expiry::run(&expiry_recorder, expiry_clipboard))
+        .map_err(|spawn_error| format!("cannot start secret expiry thread: {spawn_error}"))?;
 
     Master::new(watcher)
         .map_err(|monitor_error| format!("cannot start clipboard monitor: {monitor_error}"))

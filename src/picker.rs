@@ -5,6 +5,7 @@ pub(crate) mod state;
 
 use std::io;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
@@ -84,6 +85,8 @@ fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
 }
 
 /// Returns the chosen entry id, or `None` if the user quit.
+const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
+
 fn event_loop(
     terminal: &mut DefaultTerminal,
     state: &mut PickerState,
@@ -96,6 +99,10 @@ fn event_loop(
         }
         terminal.draw(|frame| render(frame, state, thumbnails))?;
 
+        // Wake up every second even without input, so secret countdowns keep ticking.
+        if !event::poll(REDRAW_INTERVAL)? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };

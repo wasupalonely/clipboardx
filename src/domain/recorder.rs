@@ -6,10 +6,15 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::time::{Duration, SystemTime};
 
 use crate::domain::history::{
     ClipboardEntry, EncodedImage, EntryContent, History, PushOutcome, SizeLimits,
 };
+use crate::domain::secrets::looks_like_secret;
+
+/// How long a secret stays in the history when no other value is configured.
+pub(crate) const DEFAULT_SECRET_TTL: Duration = Duration::from_secs(30);
 
 /// What `HistoryStore::trim_to` removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +37,9 @@ pub(crate) trait HistoryStore {
 
     /// Deletes everything except the `max_entries` most recent entries.
     fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, Self::Error>;
+
+    /// Deletes the entry with this content hash; a missing entry is not an error.
+    fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), Self::Error>;
 }
 
 /// Where the pixels of image entries live, apart from the history rows.
@@ -93,6 +101,7 @@ pub(crate) struct Recorder<S: HistoryStore, I: ImageFiles> {
     history: History,
     store: S,
     images: I,
+    secret_ttl: Duration,
 }
 
 impl<S: HistoryStore, I: ImageFiles> Recorder<S, I> {
@@ -112,6 +121,7 @@ impl<S: HistoryStore, I: ImageFiles> Recorder<S, I> {
             history,
             store,
             images,
+            secret_ttl: DEFAULT_SECRET_TTL,
         };
         // The rows are already gone; leftover files are removed by the orphan cleanup on a
         // later start, so a failed delete must not keep the daemon from starting now.
@@ -123,12 +133,67 @@ impl<S: HistoryStore, I: ImageFiles> Recorder<S, I> {
         Ok((recorder, trimmed.removed))
     }
 
-    /// Adds a copied text to the history and persists the change.
+    /// Test shorthand for a text copied now without a password manager hint.
+    #[cfg(test)]
+    pub fn record(&mut self, text: String) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
+        self.record_text(text, false, SystemTime::now())
+    }
+
+    /// How long secrets recorded from now on stay in the history.
+    pub fn set_secret_ttl(&mut self, secret_ttl: Duration) {
+        self.secret_ttl = secret_ttl;
+    }
+
+    /// Adds a copied text at `now`. It is a secret when the copying program said so
+    /// (`hinted_secret`), when it looks like a credential, or when the history already
+    /// holds it as a secret (a secret pasted back from the picker must stay one).
+    ///
+    /// A secret lives only in memory until `now + secret_ttl` and is never written to
+    /// the store; a copy stored before it was recognized as secret is deleted.
     ///
     /// On a storage error the in-memory history is still updated, so the value stays
     /// usable for this session even if it could not be written to disk.
-    pub fn record(&mut self, text: String) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
-        self.record_content(EntryContent::Text(text))
+    pub fn record_text(
+        &mut self,
+        text: String,
+        hinted_secret: bool,
+        now: SystemTime,
+    ) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
+        let content = EntryContent::Text(text);
+        let is_secret = hinted_secret
+            || content.as_text().is_some_and(looks_like_secret)
+            || self.history.holds_secret(&content);
+        if is_secret {
+            self.record_secret(content, now)
+        } else {
+            self.record_content(content)
+        }
+    }
+
+    fn record_secret(
+        &mut self,
+        content: EntryContent,
+        now: SystemTime,
+    ) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
+        let hash = content.hash();
+        let outcome = self.history.push(content);
+        if matches!(outcome, PushOutcome::Added | PushOutcome::MovedToFront) {
+            self.history.set_newest_expiry(now + self.secret_ttl);
+            // Always delete, not only on MovedToFront: the value may have been stored
+            // earlier and already fallen out of the in-memory history.
+            self.store.delete(&hash).map_err(RecorderError::Store)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Removes the secrets whose time is up at `now` and returns their content hashes,
+    /// so the caller can clear the clipboard if it still holds one of them.
+    pub fn expire_secrets(&mut self, now: SystemTime) -> Vec<[u8; 32]> {
+        self.history
+            .remove_expired(now)
+            .iter()
+            .map(|expired| expired.content.hash())
+            .collect()
     }
 
     /// Adds a copied image: writes its files first, so a stored entry never points
@@ -262,6 +327,12 @@ mod tests {
                     .collect(),
             })
         }
+
+        fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), io::Error> {
+            self.entries
+                .retain(|existing| existing.content.hash() != *content_hash);
+            Ok(())
+        }
     }
 
     const FULL_SUFFIX: &str = ".png";
@@ -322,6 +393,7 @@ mod tests {
         ClipboardEntry {
             content: content.into(),
             copied_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
         }
     }
 
@@ -529,6 +601,7 @@ mod tests {
         store.entries.push(ClipboardEntry {
             content: EntryContent::Image(image.info.clone()),
             copied_at: SystemTime::UNIX_EPOCH,
+            expires_at: None,
         });
 
         let (recorder, removed) = Recorder::open(store, images, 1, LIMITS).unwrap();
@@ -555,5 +628,122 @@ mod tests {
             image_files_exist(&recorder, &orphan.info.id),
             (false, false)
         );
+    }
+
+    // A dummy with the shape of an AWS access key id, so pattern detection flags it.
+    const DETECTED_SECRET: &str = "AKIAIOSFODNN7EXAMPLE";
+    const TTL: Duration = Duration::from_secs(30);
+
+    fn at_second(second: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(second)
+    }
+
+    fn secret_recorder(store: FakeStore) -> TestRecorder {
+        let (mut recorder, _) = open(store, 10, LIMITS);
+        recorder.set_secret_ttl(TTL);
+        recorder
+    }
+
+    fn newest_expiry(recorder: &TestRecorder) -> Option<SystemTime> {
+        recorder.history().newest().unwrap().expires_at
+    }
+
+    #[test]
+    fn detected_secret_stays_in_memory_with_an_expiry_and_is_not_saved() {
+        let mut recorder = secret_recorder(FakeStore::default());
+
+        let outcome = recorder
+            .record_text(DETECTED_SECRET.into(), false, at_second(100))
+            .unwrap();
+
+        assert_eq!(outcome, PushOutcome::Added);
+        assert!(recorder.store.contents().is_empty());
+        assert_eq!(history_contents(&recorder), vec![DETECTED_SECRET]);
+        assert_eq!(newest_expiry(&recorder), Some(at_second(130)));
+    }
+
+    #[test]
+    fn hinted_secret_is_not_saved_even_without_a_known_pattern() {
+        let mut recorder = secret_recorder(FakeStore::default());
+
+        recorder
+            .record_text("hunter2".into(), true, at_second(100))
+            .unwrap();
+
+        assert!(recorder.store.contents().is_empty());
+        assert_eq!(newest_expiry(&recorder), Some(at_second(130)));
+    }
+
+    #[test]
+    fn secret_stored_earlier_as_plain_text_is_deleted_from_the_store() {
+        let mut recorder = secret_recorder(FakeStore::with_contents(&["hunter2", "notes"]));
+
+        let outcome = recorder
+            .record_text("hunter2".into(), true, at_second(100))
+            .unwrap();
+
+        assert_eq!(outcome, PushOutcome::MovedToFront);
+        assert_eq!(recorder.store.contents(), vec!["notes"]);
+        assert_eq!(newest_expiry(&recorder), Some(at_second(130)));
+    }
+
+    #[test]
+    fn secret_is_removed_from_memory_when_its_ttl_expires() {
+        let mut recorder = secret_recorder(FakeStore::default());
+        recorder.record("notes".into()).unwrap();
+        recorder
+            .record_text(DETECTED_SECRET.into(), false, at_second(100))
+            .unwrap();
+
+        assert!(recorder.expire_secrets(at_second(129)).is_empty());
+        assert_eq!(
+            recorder.expire_secrets(at_second(130)),
+            vec![EntryContent::from(DETECTED_SECRET).hash()]
+        );
+
+        assert_eq!(history_contents(&recorder), vec!["notes"]);
+        assert!(recorder.expire_secrets(at_second(200)).is_empty());
+    }
+
+    #[test]
+    fn recapturing_a_secret_restarts_its_ttl_and_keeps_it_off_disk() {
+        let mut recorder = secret_recorder(FakeStore::default());
+        recorder
+            .record_text("hunter2".into(), true, at_second(100))
+            .unwrap();
+
+        // Pasted back from the picker: the clipboard no longer carries the hint.
+        let outcome = recorder
+            .record_text("hunter2".into(), false, at_second(120))
+            .unwrap();
+
+        assert_eq!(outcome, PushOutcome::MovedToFront);
+        assert!(recorder.store.contents().is_empty());
+        assert!(recorder.expire_secrets(at_second(130)).is_empty());
+        assert_eq!(recorder.expire_secrets(at_second(150)).len(), 1);
+    }
+
+    #[test]
+    fn images_are_never_secrets() {
+        let mut recorder = secret_recorder(FakeStore::default());
+
+        recorder.record_image(&test_image(8, 4, 1)).unwrap();
+
+        assert_eq!(newest_expiry(&recorder), None);
+        assert_eq!(recorder.store.contents(), vec!["image 8×4"]);
+    }
+
+    #[test]
+    fn ordinary_text_is_still_saved_without_an_expiry() {
+        let mut recorder = secret_recorder(FakeStore::default());
+
+        let outcome = recorder
+            .record_text("hello".into(), false, at_second(100))
+            .unwrap();
+
+        assert_eq!(outcome, PushOutcome::Added);
+        assert_eq!(recorder.store.contents(), vec!["hello"]);
+        assert_eq!(newest_expiry(&recorder), None);
+        assert!(recorder.expire_secrets(at_second(10_000)).is_empty());
     }
 }

@@ -162,7 +162,8 @@ fn render_preview(
         frame.render_widget(Paragraph::new("no matches").block(block), area);
         return;
     };
-    let block = Block::bordered().title(preview_title(entry));
+    let seconds_left = state.secret_seconds_left(entry, state.elapsed_ms());
+    let block = Block::bordered().title(preview_title(entry, seconds_left));
     let inner_area = block.inner(area);
 
     if let Some(image_id) = state.selected_image_id() {
@@ -206,8 +207,12 @@ fn color_swatch(entry: &WireEntry) -> Option<Span<'static>> {
     ))
 }
 
-fn preview_title(entry: &WireEntry) -> String {
+fn preview_title(entry: &WireEntry, secret_seconds_left: Option<u64>) -> String {
     let label = entry.kind.label();
+    if let Some(seconds) = secret_seconds_left {
+        // The size would hint at the secret's length for no benefit; the time left matters.
+        return format!(" {label} · expires in {seconds} s ");
+    }
     // An image preview is a summary, not a prefix of the content, so nothing is "truncated".
     if entry.kind != ContentKind::Image && entry.size_bytes > entry.preview.len() {
         format!(
@@ -279,9 +284,13 @@ mod tests {
             copied_at_ms: 0,
             kind: ContentKind::Text,
             image_id: None,
+            expires_in_ms: None,
         };
 
-        assert_eq!(preview_title(&entry), " text · first 1.0 KB of 4.0 KB ");
+        assert_eq!(
+            preview_title(&entry, None),
+            " text · first 1.0 KB of 4.0 KB "
+        );
     }
 
     #[test]
@@ -293,9 +302,10 @@ mod tests {
             copied_at_ms: 0,
             kind: ContentKind::Json,
             image_id: None,
+            expires_in_ms: None,
         };
 
-        assert_eq!(preview_title(&entry), " JSON · 6 B ");
+        assert_eq!(preview_title(&entry, None), " JSON · 6 B ");
     }
 
     #[test]
@@ -307,6 +317,7 @@ mod tests {
             copied_at_ms: 0,
             kind: ContentKind::Color,
             image_id: None,
+            expires_in_ms: None,
         };
         let swatch = color_swatch(&entry).unwrap();
         assert_eq!(swatch.style.fg, Some(Color::Rgb(0x1e, 0x90, 0xff)));
@@ -328,6 +339,7 @@ mod tests {
             copied_at_ms: 0,
             kind: ContentKind::Image,
             image_id: Some(image_id.into()),
+            expires_in_ms: None,
         }
     }
 
@@ -363,9 +375,44 @@ mod tests {
             .collect()
     }
 
+    fn secret_wire_entry() -> WireEntry {
+        WireEntry {
+            id: "secret-id".into(),
+            preview: crate::domain::secrets::SECRET_MASK.into(),
+            size_bytes: 7,
+            copied_at_ms: 0,
+            kind: ContentKind::Secret,
+            image_id: None,
+            expires_in_ms: Some(30_000),
+        }
+    }
+
+    #[test]
+    fn secret_is_drawn_masked_with_its_key_icon_and_seconds_left() {
+        let state = PickerState::new(vec![secret_wire_entry()]);
+        let mut cache = halfblock_cache(None);
+
+        let screen = draw_to_text(&state, &mut cache);
+
+        assert!(screen.contains("\u{1F511}"), "{screen}");
+        assert!(screen.contains("•••••••• secret"), "{screen}");
+        assert!(screen.contains("secret · expires in 30 s"), "{screen}");
+    }
+
+    #[test]
+    fn preview_title_of_a_secret_shows_seconds_left_instead_of_its_size() {
+        assert_eq!(
+            preview_title(&secret_wire_entry(), Some(18)),
+            " secret · expires in 18 s "
+        );
+    }
+
     #[test]
     fn preview_title_of_an_image_shows_its_png_size_without_truncation_note() {
-        assert_eq!(preview_title(&image_wire_entry("x")), " image · 120.6 KB ");
+        assert_eq!(
+            preview_title(&image_wire_entry("x"), None),
+            " image · 120.6 KB "
+        );
     }
 
     #[test]

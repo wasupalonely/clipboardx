@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use arboard::{Clipboard, ImageData};
 
@@ -23,11 +24,12 @@ pub(crate) struct HistoryBackend {
 impl DaemonBackend for HistoryBackend {
     fn list(&self, limit: usize) -> Result<Vec<WireEntry>, String> {
         let recorder = lock_recorder(&self.recorder);
+        let now = SystemTime::now();
         Ok(recorder
             .history()
             .iter()
             .take(limit)
-            .map(wire_entry)
+            .map(|entry| wire_entry(entry, now))
             .collect())
     }
 

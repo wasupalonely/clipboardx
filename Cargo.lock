@@ -274,6 +274,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "x11rb",
 ]
 
 [[package]]

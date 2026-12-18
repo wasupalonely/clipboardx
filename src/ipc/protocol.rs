@@ -1,12 +1,13 @@
 //! Wire format shared by the daemon and its clients: messages, entry ids and framing.
 
 use std::io::{self, BufRead, Write};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use crate::domain::content_kind::{ContentKind, classify};
 use crate::domain::history::{ClipboardEntry, EntryContent, content_hash, to_unix_millis};
+use crate::domain::secrets::SECRET_MASK;
 
 /// Requests are tiny (`{"type":"copy","id":"<64 hex>"}`); anything bigger is refused early.
 pub(crate) const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -52,6 +53,10 @@ pub(crate) struct WireEntry {
     /// Absent for text; optional on the wire so older peers still parse each other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_id: Option<String>,
+    /// Milliseconds left before a secret is removed, counted from when the list was sent.
+    /// Absent for regular entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
 }
 
 /// Hex identifier of a copied text.
@@ -68,10 +73,23 @@ fn to_hex(hash: &[u8; 32]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Converts a history entry into its wire form.
-pub(crate) fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
+/// Converts a history entry into its wire form; `now` measures a secret's time left.
+pub(crate) fn wire_entry(entry: &ClipboardEntry, now: SystemTime) -> WireEntry {
     let copied_at_ms = to_unix_millis(entry.copied_at);
     match &entry.content {
+        // Only the mask and the size leave the daemon; `Copy` by id still works because
+        // the id is a one-way hash of the text.
+        EntryContent::Text(text) if entry.is_secret() => WireEntry {
+            id: entry_id(text),
+            preview: SECRET_MASK.to_owned(),
+            size_bytes: text.len(),
+            copied_at_ms,
+            kind: ContentKind::Secret,
+            image_id: None,
+            expires_in_ms: entry
+                .expires_at
+                .map(|expires_at| millis_until(expires_at, now)),
+        },
         EntryContent::Text(text) => WireEntry {
             id: entry_id(text),
             preview: truncate_at_char_boundary(text, PREVIEW_BYTES).to_owned(),
@@ -79,6 +97,7 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
             copied_at_ms,
             kind: classify(text),
             image_id: None,
+            expires_in_ms: None,
         },
         // The summary doubles as the searchable text, so "image" finds every picture.
         EntryContent::Image(image) => WireEntry {
@@ -88,8 +107,17 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
             copied_at_ms,
             kind: ContentKind::Image,
             image_id: Some(image.id.clone()),
+            expires_in_ms: None,
         },
     }
+}
+
+/// Whole milliseconds from `now` until `deadline`; zero once it has passed.
+fn millis_until(deadline: SystemTime, now: SystemTime) -> u64 {
+    deadline
+        .duration_since(now)
+        .map(|left| u64::try_from(left.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
@@ -144,6 +172,7 @@ pub(crate) mod tests {
             copied_at_ms,
             kind: classify(content),
             image_id: None,
+            expires_in_ms: None,
         }
     }
 
@@ -151,6 +180,7 @@ pub(crate) mod tests {
         ClipboardEntry {
             content: content.into(),
             copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
+            expires_at: None,
         }
     }
 
@@ -166,9 +196,10 @@ pub(crate) mod tests {
         let entry = ClipboardEntry {
             content: content.clone(),
             copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
+            expires_at: None,
         };
 
-        let wired = wire_entry(&entry);
+        let wired = wire_entry(&entry, SystemTime::UNIX_EPOCH);
 
         assert_eq!(
             wired,
@@ -179,6 +210,7 @@ pub(crate) mod tests {
                 copied_at_ms: 42,
                 kind: ContentKind::Image,
                 image_id: Some(image.id.clone()),
+                expires_in_ms: None,
             }
         );
         assert_ne!(wired.id, entry_id(&image.id));
@@ -191,7 +223,7 @@ pub(crate) mod tests {
 
     #[test]
     fn wire_entry_keeps_short_content_whole() {
-        let wired = wire_entry(&history_entry("hello"));
+        let wired = wire_entry(&history_entry("hello"), SystemTime::UNIX_EPOCH);
 
         assert_eq!(wired, wire("hello", 42));
     }
@@ -201,7 +233,7 @@ pub(crate) mod tests {
         // 'ñ' is 2 bytes, so PREVIEW_BYTES / 2 + 1 of them overflow the preview by one byte.
         let content = "ñ".repeat(PREVIEW_BYTES / 2 + 1);
 
-        let wired = wire_entry(&history_entry(&content));
+        let wired = wire_entry(&history_entry(&content), SystemTime::UNIX_EPOCH);
 
         assert_eq!(wired.preview, "ñ".repeat(PREVIEW_BYTES / 2));
         assert_eq!(wired.size_bytes, content.len());
@@ -212,7 +244,7 @@ pub(crate) mod tests {
     fn kind_is_detected_from_full_content_not_truncated_preview() {
         let long_json = format!(r#"{{"data": "{}"}}"#, "x".repeat(PREVIEW_BYTES * 2));
 
-        let wired = wire_entry(&history_entry(&long_json));
+        let wired = wire_entry(&history_entry(&long_json), SystemTime::UNIX_EPOCH);
 
         assert!(wired.preview.len() < long_json.len());
         assert_eq!(wired.kind, ContentKind::Json);
@@ -258,5 +290,45 @@ pub(crate) mod tests {
         let message = read_message(BufReader::new(endless), MAX_REQUEST_BYTES).unwrap_err();
 
         assert!(message.contains("too large"), "got: {message}");
+    }
+
+    #[test]
+    fn secret_entries_go_over_the_wire_masked_with_their_time_left() {
+        let secret = "hunter2-correct-horse";
+        let copied_at = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let entry = ClipboardEntry {
+            content: secret.into(),
+            copied_at,
+            expires_at: Some(copied_at + Duration::from_secs(30)),
+        };
+
+        let wired = wire_entry(&entry, copied_at + Duration::from_millis(12_500));
+
+        assert_eq!(
+            wired,
+            WireEntry {
+                id: entry_id(secret),
+                preview: SECRET_MASK.into(),
+                size_bytes: secret.len(),
+                copied_at_ms: 100_000,
+                kind: ContentKind::Secret,
+                image_id: None,
+                expires_in_ms: Some(17_500),
+            }
+        );
+        assert!(!serde_json::to_string(&wired).unwrap().contains("hunter2"));
+    }
+
+    #[test]
+    fn secret_past_its_expiry_reports_zero_time_left() {
+        let entry = ClipboardEntry {
+            content: "hunter2".into(),
+            copied_at: std::time::UNIX_EPOCH,
+            expires_at: Some(std::time::UNIX_EPOCH + Duration::from_secs(1)),
+        };
+
+        let wired = wire_entry(&entry, std::time::UNIX_EPOCH + Duration::from_secs(5));
+
+        assert_eq!(wired.expires_in_ms, Some(0));
     }
 }

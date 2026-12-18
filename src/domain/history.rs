@@ -95,6 +95,23 @@ impl From<&str> for EntryContent {
 pub(crate) struct ClipboardEntry {
     pub content: EntryContent,
     pub copied_at: SystemTime,
+    /// Set only for secrets: they live in memory until this moment and are never stored.
+    pub expires_at: Option<SystemTime>,
+}
+
+impl ClipboardEntry {
+    /// A regular entry, kept until it is trimmed.
+    pub fn new(content: EntryContent, copied_at: SystemTime) -> Self {
+        Self {
+            content,
+            copied_at,
+            expires_at: None,
+        }
+    }
+
+    pub fn is_secret(&self) -> bool {
+        self.expires_at.is_some()
+    }
 }
 
 /// Largest entries the history accepts. Text and images have separate limits
@@ -194,11 +211,37 @@ impl History {
         if self.entries.len() == self.capacity {
             self.entries.pop_back();
         }
-        self.entries.push_front(ClipboardEntry {
-            content,
-            copied_at: SystemTime::now(),
-        });
+        self.entries
+            .push_front(ClipboardEntry::new(content, SystemTime::now()));
         PushOutcome::Added
+    }
+
+    /// Turns the newest entry into a secret that expires at `expires_at`, or extends it.
+    pub fn set_newest_expiry(&mut self, expires_at: SystemTime) {
+        if let Some(newest) = self.entries.front_mut() {
+            newest.expires_at = Some(expires_at);
+        }
+    }
+
+    /// Whether `content` is already in the history as a secret.
+    pub fn holds_secret(&self, content: &EntryContent) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.is_secret() && entry.content.is_same_value(content))
+    }
+
+    /// Removes the secrets whose expiry is at or before `now` and returns them.
+    pub fn remove_expired(&mut self, now: SystemTime) -> Vec<ClipboardEntry> {
+        let is_expired =
+            |entry: &ClipboardEntry| entry.expires_at.is_some_and(|expires_at| expires_at <= now);
+        // Called every second under the shared lock: skip rebuilding the deque when
+        // nothing expired, which is almost always.
+        if !self.entries.iter().any(is_expired) {
+            return Vec::new();
+        }
+        let (expired, kept): (Vec<_>, Vec<_>) = self.entries.drain(..).partition(is_expired);
+        self.entries.extend(kept);
+        expired
     }
 
     pub fn len(&self) -> usize {
@@ -273,10 +316,7 @@ mod tests {
     }
 
     fn saved_entry(content: &str) -> ClipboardEntry {
-        ClipboardEntry {
-            content: content.into(),
-            copied_at: SystemTime::UNIX_EPOCH,
-        }
+        ClipboardEntry::new(content.into(), SystemTime::UNIX_EPOCH)
     }
 
     fn image(id: &str, png_bytes: usize) -> EntryContent {

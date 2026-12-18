@@ -22,3 +22,12 @@ max_image_size_kb = 5120
 # Lower is more responsive; higher uses slightly less CPU.
 # Allowed: 50 to 2000. Default: 100.
 watch_interval_ms = 100
+
+[secrets]
+# How long a secret stays in the history, in seconds. Secrets are text that looks like
+# a credential (AWS keys, private keys, JWTs, GitHub/Slack/`sk-` tokens) or that a
+# password manager marked as secret. They are kept only in memory, never written to
+# disk, and when the time is up they are removed and the clipboard is cleared if it
+# still holds them. Copying one again restarts its time.
+# Allowed: 5 to 600. Default: 30.
+ttl_seconds = 30
