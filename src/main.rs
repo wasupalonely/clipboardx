@@ -7,22 +7,25 @@ use std::time::Duration;
 use arboard::Clipboard;
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
 use clipboardx::config::{self, Config};
-use clipboardx::history::{History, PushOutcome, preview};
+use clipboardx::history::{PushOutcome, preview};
+use clipboardx::paths;
+use clipboardx::recorder::Recorder;
+use clipboardx::sqlite_store::SqliteStore;
 
 const PREVIEW_MAX_CHARS: usize = 80;
 
 /// Reacts to clipboard change notifications by reading the new value into the history.
 struct ClipboardWatcher {
     clipboard: Clipboard,
-    history: History,
+    recorder: Recorder<SqliteStore>,
     config: Config,
 }
 
 impl ClipboardWatcher {
-    fn new(config: Config) -> Result<Self, arboard::Error> {
+    fn new(config: Config, recorder: Recorder<SqliteStore>) -> Result<Self, arboard::Error> {
         Ok(Self {
             clipboard: Clipboard::new()?,
-            history: History::new(config.max_entries, config.max_entry_bytes),
+            recorder,
             config,
         })
     }
@@ -43,7 +46,7 @@ impl ClipboardWatcher {
         };
         println!(
             "[{label:>6}] ({} stored) {}",
-            self.history.len(),
+            self.recorder.history().len(),
             preview(content, PREVIEW_MAX_CHARS)
         );
     }
@@ -52,10 +55,11 @@ impl ClipboardWatcher {
 impl ClipboardHandler for ClipboardWatcher {
     fn on_clipboard_change(&mut self) -> CallbackResult {
         match self.clipboard.get_text() {
-            Ok(text) => {
-                let outcome = self.history.push(text.clone());
-                self.report(outcome, &text);
-            }
+            Ok(text) => match self.recorder.record(text.clone()) {
+                Ok(outcome) => self.report(outcome, &text),
+                // The value is still in memory for this session; only persistence failed.
+                Err(store_error) => eprintln!("[ error] could not save entry: {store_error}"),
+            },
             // Images and other non-text formats arrive here; they are supported in a later phase.
             Err(arboard::Error::ContentNotAvailable) => {
                 eprintln!("[ skip ] clipboard holds non-text content");
@@ -79,7 +83,7 @@ impl ClipboardHandler for ClipboardWatcher {
 }
 
 fn load_config() -> Result<Config, String> {
-    let config_path = config::default_path()
+    let config_path = paths::config_file()
         .ok_or("cannot locate config directory: neither XDG_CONFIG_HOME nor HOME is set")?;
 
     let loaded =
@@ -92,6 +96,25 @@ fn load_config() -> Result<Config, String> {
     Ok(loaded.config)
 }
 
+fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
+    let db_path = paths::history_db()
+        .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
+
+    let store = SqliteStore::open(&db_path).map_err(|store_error| store_error.to_string())?;
+    let (recorder, removed) = Recorder::open(store, config.max_entries, config.max_entry_bytes)
+        .map_err(|store_error| store_error.to_string())?;
+
+    println!(
+        "clipboardx: history {} ({} entries restored)",
+        db_path.display(),
+        recorder.history().len()
+    );
+    if removed > 0 {
+        eprintln!("[ warn ] removed {removed} old entries to respect history.max_entries");
+    }
+    Ok(recorder)
+}
+
 fn main() -> ExitCode {
     let config = match load_config() {
         Ok(config) => config,
@@ -101,7 +124,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let watcher = match ClipboardWatcher::new(config) {
+    let recorder = match open_recorder(&config) {
+        Ok(recorder) => recorder,
+        Err(store_error) => {
+            eprintln!("{store_error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let watcher = match ClipboardWatcher::new(config, recorder) {
         Ok(watcher) => watcher,
         Err(open_error) => {
             eprintln!("could not open the system clipboard: {open_error}");

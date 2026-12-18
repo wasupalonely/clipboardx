@@ -248,20 +248,12 @@ fn write_default_template(path: &Path) -> Result<(), ConfigError> {
 /// Config location following the XDG spec: `$XDG_CONFIG_HOME/clipboardx/config.toml`,
 /// falling back to `$HOME/.config/clipboardx/config.toml`.
 pub fn default_path() -> Option<PathBuf> {
-    let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
-    let home = std::env::var("HOME").ok();
-    resolve_path(xdg_config_home.as_deref(), home.as_deref())
+    crate::paths::config_file()
 }
 
+#[cfg(test)]
 fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-    let config_base = xdg_config_home
-        .map(PathBuf::from)
-        .filter(|xdg_dir| xdg_dir.is_absolute())
-        .or_else(|| {
-            home.filter(|home_dir| !home_dir.is_empty())
-                .map(|home_dir| Path::new(home_dir).join(".config"))
-        })?;
-
+    let config_base = crate::paths::resolve_base_dir(xdg_config_home, home, ".config")?;
     Some(config_base.join("clipboardx").join("config.toml"))
 }
 

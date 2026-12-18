@@ -46,6 +46,29 @@ impl History {
         }
     }
 
+    /// Rebuilds a history from previously saved entries (newest first),
+    /// keeping only the first `capacity` of them.
+    pub fn restore(
+        newest_first: Vec<ClipboardEntry>,
+        capacity: usize,
+        max_entry_bytes: usize,
+    ) -> Self {
+        let mut history = Self::new(capacity, max_entry_bytes);
+        history
+            .entries
+            .extend(newest_first.into_iter().take(capacity));
+        history
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The most recently copied entry, if any.
+    pub fn newest(&self) -> Option<&ClipboardEntry> {
+        self.entries.front()
+    }
+
     pub fn push(&mut self, content: String) -> PushOutcome {
         if content.trim().is_empty() {
             return PushOutcome::Ignored;
@@ -115,6 +138,56 @@ mod tests {
     use super::*;
 
     const TEST_MAX_BYTES: usize = 1_024;
+
+    fn saved_entry(content: &str) -> ClipboardEntry {
+        ClipboardEntry {
+            content: content.to_owned(),
+            copied_at: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    #[test]
+    fn restore_keeps_saved_order_and_timestamps() {
+        let history = History::restore(
+            vec![saved_entry("new"), saved_entry("old")],
+            10,
+            TEST_MAX_BYTES,
+        );
+
+        assert_eq!(contents(&history), vec!["new", "old"]);
+        assert_eq!(history.newest().unwrap().copied_at, SystemTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn restore_drops_entries_beyond_capacity() {
+        let history = History::restore(
+            vec![saved_entry("c"), saved_entry("b"), saved_entry("a")],
+            2,
+            TEST_MAX_BYTES,
+        );
+
+        assert_eq!(contents(&history), vec!["c", "b"]);
+    }
+
+    #[test]
+    fn restored_history_still_deduplicates() {
+        let mut history =
+            History::restore(vec![saved_entry("b"), saved_entry("a")], 10, TEST_MAX_BYTES);
+
+        assert_eq!(history.push("a".into()), PushOutcome::MovedToFront);
+        assert_eq!(contents(&history), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn newest_returns_most_recent_entry_or_none() {
+        let mut history = History::new(10, TEST_MAX_BYTES);
+        assert!(history.newest().is_none());
+
+        history.push("first".into());
+        history.push("second".into());
+
+        assert_eq!(history.newest().unwrap().content, "second");
+    }
 
     #[test]
     fn push_rejects_values_larger_than_max_entry_size() {

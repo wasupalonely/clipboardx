@@ -5,7 +5,10 @@ edition = "2024"
 
 [dependencies]
 arboard = "3"
+blake3 = "1.8.9"
 clipboard-master = "4"
+libc = "0.2.191"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 toml = "1.2.3"
 
