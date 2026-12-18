@@ -1,0 +1,362 @@
+//! The picker window: search line, history list, preview pane and help line.
+//!
+//! All search, selection and choice rules live in `PickerState`; this module only
+//! draws it and feeds it the window's input through `to_picker_keys`.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+};
+
+use super::logic::{FocusTracker, scroll_to_show_row, to_picker_keys};
+use crate::domain::content_kind::{ContentKind, parse_hex_color};
+use crate::domain::history::{preview, to_unix_millis};
+use crate::ipc::client;
+use crate::ipc::protocol::WireEntry;
+use crate::picker::format::{format_age, preview_title};
+use crate::picker::state::{PickerAction, PickerState};
+use crate::storage::image_store::decode_thumbnail;
+
+const ROW_HEIGHT: f32 = 26.0;
+const LIST_WIDTH_SHARE: f32 = 0.55;
+/// Characters of a row's text before egui truncates it to the column width anyway.
+const ROW_PREVIEW_CHARS: usize = 200;
+/// Secrets show seconds left, so the window repaints at least this often.
+const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
+/// Plain ASCII on purpose: egui's bundled fonts have no arrows or emoji.
+const HELP: &str = "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close";
+const KIND_CHIP_WIDTH: f32 = 46.0;
+
+/// What the window shows: the history, or why it cannot show it.
+pub(crate) enum Content {
+    History(PickerState),
+    /// The daemon is not running, or the history is empty.
+    Message(String),
+}
+
+pub(crate) struct PickerWindow {
+    socket: PathBuf,
+    content: Content,
+    /// Decoded thumbnails by entry id. Failures are not kept, so a passing IPC error
+    /// is retried on the next repaint.
+    thumbnails: HashMap<String, TextureHandle>,
+    focus: FocusTracker,
+    /// Set when a choice failed, so the window stays open and says why.
+    error: Option<String>,
+    list_offset: f32,
+    list_view_height: f32,
+    /// The selection drawn last frame; a change scrolls the list to keep it visible.
+    drawn_selection: Option<usize>,
+}
+
+impl PickerWindow {
+    pub fn new(socket: PathBuf, content: Content) -> Self {
+        Self {
+            socket,
+            content,
+            thumbnails: HashMap::new(),
+            focus: FocusTracker::default(),
+            error: None,
+            list_offset: 0.0,
+            list_view_height: 0.0,
+            drawn_selection: None,
+        }
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|input| input.events.clone());
+        for key in to_picker_keys(&events) {
+            let action = match &mut self.content {
+                Content::History(state) => state.handle_key(key),
+                // Only Esc means anything without a history.
+                Content::Message(_) if key.code == ratatui::crossterm::event::KeyCode::Esc => {
+                    PickerAction::Quit
+                }
+                Content::Message(_) => PickerAction::Continue,
+            };
+            self.act(ctx, action);
+        }
+    }
+
+    fn act(&mut self, ctx: &egui::Context, action: PickerAction) {
+        match action {
+            PickerAction::Continue => {}
+            PickerAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            PickerAction::Choose { id, paste } => self.choose(ctx, &id, paste),
+        }
+    }
+
+    /// Copies (and with `paste`, pastes) the entry, then closes. The request goes out
+    /// while this window still has the focus: the daemon pastes once the focus moves on.
+    fn choose(&mut self, ctx: &egui::Context, id: &str, paste: bool) {
+        match client::copy_entry(&self.socket, id, paste) {
+            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(copy_error) => self.error = Some(copy_error.to_string()),
+        }
+    }
+
+    fn thumbnail(&mut self, ctx: &egui::Context, entry_id: &str) -> Result<TextureHandle, String> {
+        if let Some(cached) = self.thumbnails.get(entry_id) {
+            return Ok(cached.clone());
+        }
+        let loaded = load_thumbnail(ctx, &self.socket, entry_id)?;
+        self.thumbnails.insert(entry_id.to_owned(), loaded.clone());
+        Ok(loaded)
+    }
+}
+
+impl eframe::App for PickerWindow {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self
+            .focus
+            .lost_focus(ctx.input(|input| input.viewport().focused))
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+        self.handle_input(&ctx);
+
+        egui::Frame::new()
+            .fill(ctx.global_style().visuals.panel_fill)
+            .stroke(Stroke::new(
+                1.0,
+                ctx.global_style().visuals.weak_text_color(),
+            ))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                self.draw(ui);
+            });
+        ctx.request_repaint_after(REDRAW_INTERVAL);
+    }
+}
+
+impl PickerWindow {
+    fn draw(&mut self, ui: &mut Ui) {
+        let Content::History(state) = &self.content else {
+            let Content::Message(message) = &self.content else {
+                unreachable!("content is either a history or a message");
+            };
+            draw_message(ui, message);
+            return;
+        };
+        draw_search_line(ui, state);
+        ui.separator();
+
+        let body_height = ui.available_height() - 2.0 * ROW_HEIGHT;
+        let list_width = ui.available_width() * LIST_WIDTH_SHARE;
+        ui.horizontal_top(|ui| {
+            ui.set_height(body_height);
+            // Top-down explicitly: the rows would otherwise inherit this horizontal layout.
+            ui.allocate_ui_with_layout(
+                Vec2::new(list_width, body_height),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| self.draw_list(ui),
+            );
+            ui.separator();
+            ui.vertical(|ui| self.draw_preview(ui));
+        });
+
+        ui.separator();
+        match &self.error {
+            Some(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+            None => ui.weak(HELP),
+        };
+    }
+
+    fn draw_list(&mut self, ui: &mut Ui) {
+        let Content::History(state) = &mut self.content else {
+            return;
+        };
+        let selected = state.selected_index();
+        let mut scroll = ScrollArea::vertical()
+            .id_salt("history")
+            .auto_shrink([false, false]);
+        if let Some(row) = selected.filter(|_| selected != self.drawn_selection) {
+            // `show_rows` puts item spacing between rows, so that is the real row stride.
+            let row_stride = ROW_HEIGHT + ui.spacing().item_spacing.y;
+            let offset =
+                scroll_to_show_row(row, row_stride, self.list_offset, self.list_view_height);
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        self.drawn_selection = selected;
+
+        let now_ms = to_unix_millis(SystemTime::now());
+        let entries: Vec<WireEntry> = state.visible().cloned().collect();
+        let mut clicked = None;
+        let output = scroll.show_rows(ui, ROW_HEIGHT, entries.len(), |ui, rows| {
+            for row in rows {
+                let response = draw_row(ui, &entries[row], selected == Some(row), now_ms);
+                if response.double_clicked() {
+                    clicked = Some((row, true));
+                } else if response.clicked() {
+                    clicked = Some((row, false));
+                }
+            }
+        });
+        self.list_offset = output.state.clamped_offset().y;
+        self.list_view_height = output.inner_rect.height();
+
+        if let Some((row, choose)) = clicked {
+            state.select(row);
+            if choose {
+                let ctx = ui.ctx().clone();
+                let action = state.handle_key(ratatui::crossterm::event::KeyEvent::new(
+                    ratatui::crossterm::event::KeyCode::Enter,
+                    ratatui::crossterm::event::KeyModifiers::NONE,
+                ));
+                self.act(&ctx, action);
+            }
+        }
+    }
+
+    fn draw_preview(&mut self, ui: &mut Ui) {
+        let Content::History(state) = &self.content else {
+            return;
+        };
+        let Some(entry) = state.selected_entry().cloned() else {
+            ui.weak("no matches");
+            return;
+        };
+        let seconds_left = state.secret_seconds_left(&entry, state.elapsed_ms());
+        ui.strong(preview_title(&entry, seconds_left).trim());
+        ui.add_space(4.0);
+
+        if entry.kind == ContentKind::Image {
+            let ctx = ui.ctx().clone();
+            match self.thumbnail(&ctx, &entry.id) {
+                Ok(texture) => {
+                    ui.add(egui::Image::new(&texture).max_size(ui.available_size()));
+                }
+                Err(reason) => {
+                    ui.weak(reason);
+                }
+            }
+            return;
+        }
+        ScrollArea::vertical()
+            .id_salt("preview")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new(&entry.preview).monospace());
+            });
+    }
+}
+
+fn draw_message(ui: &mut Ui, message: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() / 3.0);
+        ui.heading("clipboardx");
+        ui.add_space(8.0);
+        ui.label(message);
+        ui.add_space(8.0);
+        ui.weak("Esc close");
+    });
+}
+
+fn draw_search_line(ui: &mut Ui, state: &PickerState) {
+    ui.horizontal(|ui| {
+        if state.query().is_empty() {
+            ui.weak("type to search");
+        } else {
+            // A thin bar after the text stands in for a cursor: typing always appends.
+            ui.label(RichText::new(format!("{}▏", state.query())).size(16.0));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.weak(format!("{}/{}", state.match_count(), state.total_count()));
+        });
+    });
+}
+
+/// One history row: age, kind icon, color swatch and the first line of text.
+fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), ui.visuals().selection.bg_fill);
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), ui.visuals().faint_bg_color);
+    }
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(Vec2::new(6.0, 0.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    row_ui.add_sized(
+        Vec2::new(34.0, ROW_HEIGHT),
+        egui::Label::new(
+            RichText::new(format_age(now_ms, entry.copied_at_ms))
+                .weak()
+                .small(),
+        ),
+    );
+    draw_kind_chip(&mut row_ui, entry.kind);
+    if let Some(swatch) = color_swatch(entry) {
+        let (swatch_rect, _) = row_ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+        row_ui
+            .painter()
+            .rect_filled(swatch_rect, CornerRadius::same(2), swatch);
+    }
+    row_ui.add(egui::Label::new(preview(&entry.preview, ROW_PREVIEW_CHARS)).truncate());
+    response
+}
+
+/// A small colored tag with the entry's kind, in place of the terminal picker's emoji.
+fn draw_kind_chip(ui: &mut Ui, kind: ContentKind) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(KIND_CHIP_WIDTH, 16.0), Sense::hover());
+    let color = kind_color(kind);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.25));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        kind.label(),
+        egui::FontId::proportional(10.5),
+        color,
+    );
+}
+
+fn kind_color(kind: ContentKind) -> Color32 {
+    match kind {
+        ContentKind::Text => Color32::from_rgb(170, 170, 170),
+        ContentKind::Json => Color32::from_rgb(230, 190, 90),
+        ContentKind::Url => Color32::from_rgb(110, 170, 250),
+        ContentKind::Color => Color32::from_rgb(220, 130, 220),
+        ContentKind::Path => Color32::from_rgb(120, 200, 140),
+        ContentKind::Code => Color32::from_rgb(120, 210, 210),
+        ContentKind::Image => Color32::from_rgb(250, 150, 100),
+        ContentKind::Secret => Color32::from_rgb(240, 100, 100),
+    }
+}
+
+fn color_swatch(entry: &WireEntry) -> Option<Color32> {
+    if entry.kind != ContentKind::Color {
+        return None;
+    }
+    let (red, green, blue) = parse_hex_color(&entry.preview)?;
+    Some(Color32::from_rgb(red, green, blue))
+}
+
+/// Asks the daemon for the thumbnail and uploads it as a texture.
+fn load_thumbnail(
+    ctx: &egui::Context,
+    socket: &std::path::Path,
+    entry_id: &str,
+) -> Result<TextureHandle, String> {
+    let png = client::fetch_thumbnail(socket, entry_id)
+        .map_err(|fetch_error| format!("no thumbnail: {fetch_error}"))?;
+    let rgba = decode_thumbnail(&png)
+        .map_err(|decode_error| format!("cannot decode thumbnail: {decode_error}"))?
+        .into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let image = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    Ok(ctx.load_texture(entry_id, image, TextureOptions::LINEAR))
+}

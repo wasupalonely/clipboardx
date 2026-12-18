@@ -140,6 +140,14 @@ impl PickerState {
         PickerAction::Continue
     }
 
+    /// Highlights the row at `index` within `visible()`, as a mouse click does.
+    /// Rows past the end are ignored so a stale click cannot select nothing.
+    pub fn select(&mut self, index: usize) {
+        if index < self.matches.len() {
+            self.selected = index;
+        }
+    }
+
     fn move_selection_up(&mut self) {
         self.selected = self.selected.saturating_sub(1);
     }
@@ -356,6 +364,17 @@ mod tests {
         let action = press(&mut state, KeyCode::Enter);
 
         assert_eq!(action, pasted(entry_id("second")));
+    }
+
+    #[test]
+    fn select_highlights_a_visible_row_and_ignores_rows_past_the_end() {
+        let mut state = picker(&["first", "second", "third"]);
+
+        state.select(2);
+        assert_eq!(state.selected_entry().unwrap().preview, "third");
+
+        state.select(7);
+        assert_eq!(state.selected_entry().unwrap().preview, "third");
     }
 
     #[test]

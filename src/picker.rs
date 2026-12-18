@@ -1,5 +1,6 @@
 //! Terminal picker: draws the history, reads keys, and asks the daemon to copy the choice.
 
+pub(crate) mod format;
 mod render;
 pub(crate) mod state;
 

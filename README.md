@@ -18,9 +18,16 @@ cargo build --release
 # 1. Start the daemon (keep it running; it records what you copy)
 ./target/release/clipboardx daemon
 
-# 2. Open the picker from any terminal
+# 2. Open the picker: in a small window, or inside the current terminal
+./target/release/clipboardx gui
 ./target/release/clipboardx
 ```
+
+The window (`clipboardx gui`) opens centered on the monitor under the mouse pointer,
+without borders and above other windows. It closes after a choice, with `Esc`, or as soon
+as you click elsewhere. It works like the terminal picker: same search, same keys, and a
+click selects a row while a double click pastes it. Kinds show as small colored tags
+instead of the terminal's emoji.
 
 Search syntax (from the `nucleo` matcher): words separated by spaces must all match;
 `^foo` matches at the start, `foo$` at the end, `'foo` requires the exact text, and `!foo`
@@ -53,7 +60,8 @@ the image itself, ready to paste into any program that accepts pictures.
 
 | Command | What it does |
 |---|---|
-| `clipboardx` / `clipboardx pick` | Open the history picker |
+| `clipboardx` / `clipboardx pick` | Open the history picker in the terminal |
+| `clipboardx gui` | Open the history picker in a small window |
 | `clipboardx daemon` | Watch the clipboard and record history |
 | `clipboardx help` | Show usage |
 
@@ -84,8 +92,9 @@ Then run `systemctl --user enable --now clipboardx`. Its log is in
 Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts → add one with the command:
 
 ```sh
+/path/to/clipboardx gui
+# or, to use the terminal picker:
 gnome-terminal --title=clipboardx -- /path/to/clipboardx pick
-# or, with kitty:
 kitty --class clipboardx --title clipboardx /path/to/clipboardx pick
 ```
 
