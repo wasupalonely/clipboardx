@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::content_kind::{ContentKind, classify};
 use crate::history::{ClipboardEntry, content_hash, to_unix_millis};
 
 /// Requests are tiny (`{"type":"copy","id":"<64 hex>"}`); anything bigger is refused early.
@@ -59,6 +60,8 @@ pub struct WireEntry {
     pub preview: String,
     pub size_bytes: usize,
     pub copied_at_ms: i64,
+    /// Detected from the full content, not the preview.
+    pub kind: ContentKind,
 }
 
 /// Hex identifier of a clipboard value.
@@ -76,6 +79,7 @@ pub fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
         preview: truncate_at_char_boundary(&entry.content, PREVIEW_BYTES).to_owned(),
         size_bytes: entry.content.len(),
         copied_at_ms: to_unix_millis(entry.copied_at),
+        kind: classify(&entry.content),
     }
 }
 
@@ -413,6 +417,7 @@ mod tests {
             preview: content.to_owned(),
             size_bytes: content.len(),
             copied_at_ms,
+            kind: classify(content),
         }
     }
 
@@ -440,6 +445,16 @@ mod tests {
         assert_eq!(wired.preview, "ñ".repeat(PREVIEW_BYTES / 2));
         assert_eq!(wired.size_bytes, content.len());
         assert_eq!(wired.id, entry_id(&content));
+    }
+
+    #[test]
+    fn kind_is_detected_from_full_content_not_truncated_preview() {
+        let long_json = format!(r#"{{"data": "{}"}}"#, "x".repeat(PREVIEW_BYTES * 2));
+
+        let wired = wire_entry(&history_entry(&long_json));
+
+        assert!(wired.preview.len() < long_json.len());
+        assert_eq!(wired.kind, ContentKind::Json);
     }
 
     #[test]

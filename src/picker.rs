@@ -8,11 +8,12 @@ use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::config::MAX_ENTRIES_RANGE;
+use crate::content_kind::{ContentKind, parse_hex_color};
 use crate::history::{preview, to_unix_millis};
 use crate::ipc::{self, WireEntry};
 use crate::paths;
@@ -122,16 +123,21 @@ fn render_search(frame: &mut Frame, state: &PickerState, area: Rect) {
 
 fn render_list(frame: &mut Frame, state: &PickerState, area: Rect) {
     let now_ms = to_unix_millis(SystemTime::now());
-    // Border (2) + highlight symbol (2) + age column (8).
-    let text_width = usize::from(area.width).saturating_sub(12).max(10);
+    // Border (2) + highlight symbol (2) + age column (8) + icon (3) + color swatch (3).
+    let text_width = usize::from(area.width).saturating_sub(18).max(10);
 
     let items: Vec<ListItem> = state
         .visible()
         .map(|entry| {
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 Span::raw(format!("{:>6}  ", format_age(now_ms, entry.copied_at_ms))).dim(),
-                Span::raw(preview(&entry.preview, text_width)),
-            ]))
+                Span::raw(format!("{} ", entry.kind.icon())),
+            ];
+            if let Some(swatch) = color_swatch(entry) {
+                spans.push(swatch);
+            }
+            spans.push(Span::raw(preview(&entry.preview, text_width)));
+            ListItem::new(Line::from(spans))
         })
         .collect();
 
@@ -155,15 +161,28 @@ fn render_preview(frame: &mut Frame, state: &PickerState, area: Rect) {
     frame.render_widget(paragraph, area);
 }
 
+/// A small block painted in the entry's color, so `#1e90ff` shows what it looks like.
+fn color_swatch(entry: &WireEntry) -> Option<Span<'static>> {
+    if entry.kind != ContentKind::Color {
+        return None;
+    }
+    let (red, green, blue) = parse_hex_color(&entry.preview)?;
+    Some(Span::styled(
+        "██ ",
+        Style::new().fg(Color::Rgb(red, green, blue)),
+    ))
+}
+
 fn preview_title(entry: &WireEntry) -> String {
+    let label = entry.kind.label();
     if entry.size_bytes > entry.preview.len() {
         format!(
-            " preview (first {} of {}) ",
+            " {label} · first {} of {} ",
             format_size(entry.preview.len()),
             format_size(entry.size_bytes)
         )
     } else {
-        format!(" preview ({}) ", format_size(entry.size_bytes))
+        format!(" {label} · {} ", format_size(entry.size_bytes))
     }
 }
 
@@ -224,8 +243,38 @@ mod tests {
             preview: "x".repeat(1_024),
             size_bytes: 4_096,
             copied_at_ms: 0,
+            kind: ContentKind::Text,
         };
 
-        assert_eq!(preview_title(&entry), " preview (first 1.0 KB of 4.0 KB) ");
+        assert_eq!(preview_title(&entry), " text · first 1.0 KB of 4.0 KB ");
+    }
+
+    #[test]
+    fn preview_title_names_the_detected_kind() {
+        let entry = WireEntry {
+            id: String::new(),
+            preview: "[1, 2]".into(),
+            size_bytes: 6,
+            copied_at_ms: 0,
+            kind: ContentKind::Json,
+        };
+
+        assert_eq!(preview_title(&entry), " JSON · 6 B ");
+    }
+
+    #[test]
+    fn only_color_entries_get_a_swatch() {
+        let mut entry = WireEntry {
+            id: String::new(),
+            preview: "#1e90ff".into(),
+            size_bytes: 7,
+            copied_at_ms: 0,
+            kind: ContentKind::Color,
+        };
+        let swatch = color_swatch(&entry).unwrap();
+        assert_eq!(swatch.style.fg, Some(Color::Rgb(0x1e, 0x90, 0xff)));
+
+        entry.kind = ContentKind::Text;
+        assert!(color_swatch(&entry).is_none());
     }
 }

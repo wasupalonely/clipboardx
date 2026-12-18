@@ -160,6 +160,7 @@ mod tests {
             preview: content.to_owned(),
             size_bytes: content.len(),
             copied_at_ms: 0,
+            kind: crate::content_kind::classify(content),
         }
     }
 

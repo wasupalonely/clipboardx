@@ -4,6 +4,8 @@ A fast, private clipboard history for Linux (X11), written in Rust.
 
 - Records every text you copy, deduplicated, newest first.
 - Fuzzy search: typing `jsnfmt` finds `json format`.
+- Detects the type of each entry and shows an icon: 📝 text, 📦 JSON, 🔗 URL, 🎨 color
+  (with a swatch), 📁 path, 💻 code.
 - History survives restarts, stored in a database only your user can read.
 
 ## Usage

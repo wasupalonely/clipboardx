@@ -1,4 +1,5 @@
 pub mod config;
+pub mod content_kind;
 pub mod daemon;
 pub mod history;
 pub mod ipc;
