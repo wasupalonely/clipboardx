@@ -7,6 +7,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::ipc::WireEntry;
 
+/// Longer queries add nothing to a fuzzy search, and each keystroke re-scores every
+/// entry, so a huge accidental paste would otherwise freeze the picker.
+pub const MAX_QUERY_CHARS: usize = 256;
+
 /// What the picker should do after a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PickerAction {
@@ -88,7 +92,7 @@ impl PickerState {
                 shorter.pop();
                 self.set_query(shorter);
             }
-            KeyCode::Char(letter) if !ctrl => {
+            KeyCode::Char(letter) if !ctrl && self.query.chars().count() < MAX_QUERY_CHARS => {
                 let longer = format!("{}{letter}", self.query);
                 self.set_query(longer);
             }
@@ -320,6 +324,34 @@ mod tests {
         press_ctrl(&mut state, 'n');
 
         assert_eq!(state.query(), "");
+    }
+
+    #[test]
+    fn query_is_capped_so_huge_pastes_cannot_freeze_the_picker() {
+        let mut state = picker(&["abc"]);
+
+        type_text(&mut state, &"a".repeat(MAX_QUERY_CHARS + 50));
+
+        assert_eq!(state.query().chars().count(), MAX_QUERY_CHARS);
+    }
+
+    #[test]
+    fn documented_search_operators_work() {
+        let entries = ["foo bar", "foo baz", "bar foo"];
+        let filtered = |query: &str| {
+            let mut state = picker(&entries);
+            type_text(&mut state, query);
+            let mut found: Vec<String> = state.visible().map(|e| e.preview.clone()).collect();
+            found.sort();
+            found
+        };
+
+        assert_eq!(filtered("foo !baz"), vec!["bar foo", "foo bar"]);
+        assert_eq!(filtered("^bar"), vec!["bar foo"]);
+        assert_eq!(filtered("baz$"), vec!["foo baz"]);
+        // "fob" matches "foo bar" fuzzily, but no entry contains the exact text "fob".
+        assert!(!filtered("fob").is_empty());
+        assert!(filtered("'fob").is_empty());
     }
 
     #[test]

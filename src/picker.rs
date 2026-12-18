@@ -115,7 +115,8 @@ fn render_search(frame: &mut Frame, state: &PickerState, area: Rect) {
     frame.render_widget(search, area);
 
     // Show the text cursor right after the query, inside the border.
-    let cursor_x = area.x + 3 + state.query().chars().count() as u16;
+    let query_width = u16::try_from(state.query().chars().count()).unwrap_or(u16::MAX);
+    let cursor_x = area.x.saturating_add(3).saturating_add(query_width);
     frame.set_cursor_position((cursor_x.min(area.right().saturating_sub(2)), area.y + 1));
 }
 

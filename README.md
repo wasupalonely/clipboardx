@@ -18,6 +18,11 @@ cargo build --release
 ./target/release/clipboardx
 ```
 
+Search syntax (from the `nucleo` matcher): words separated by spaces must all match;
+`^foo` matches at the start, `foo$` at the end, `'foo` requires the exact text, and `!foo`
+excludes entries containing it. An all-lowercase query ignores case; any uppercase letter
+makes it case-sensitive. Search looks at the first 1 KB of each entry.
+
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
 entry back to the clipboard, `Ctrl+U` to clear the search, `Esc` to quit. Then paste with `Ctrl+V`.
 

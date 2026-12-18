@@ -19,8 +19,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::history::{ClipboardEntry, content_hash, to_unix_millis};
 
-/// Lists carry previews, not full contents, so even 10,000 entries stay well below this.
-pub const MAX_MESSAGE_BYTES: u64 = 24 * 1024 * 1024;
+/// Requests are tiny (`{"type":"copy","id":"<64 hex>"}`); anything bigger is refused early.
+pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
+
+/// Worst case list: 10,000 previews of 1 KB, where JSON escaping of control
+/// characters (`\u00XX`) can grow each one up to 6x.
+pub const MAX_RESPONSE_BYTES: u64 = 80 * 1024 * 1024;
 
 /// Bytes of content sent per entry in a list; enough to recognize and fuzzy-search it.
 pub const PREVIEW_BYTES: usize = 1_024;
@@ -166,7 +170,7 @@ pub fn serve_connection(
     mut writer: impl Write,
     backend: &dyn DaemonBackend,
 ) -> io::Result<()> {
-    let response = match read_message(reader) {
+    let response = match read_message(reader, MAX_REQUEST_BYTES) {
         Ok(None) => return Ok(()),
         Ok(Some(line)) => match serde_json::from_str::<Request>(line.trim_end()) {
             Ok(request) => handle_request(request, backend),
@@ -185,10 +189,10 @@ fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Resul
     writer.flush()
 }
 
-/// Reads one newline-terminated message, refusing anything over `MAX_MESSAGE_BYTES`.
+/// Reads one newline-terminated message, refusing anything over `max_bytes`.
 /// Returns `Ok(None)` when the peer closed the connection without sending anything.
-fn read_message(reader: impl BufRead) -> Result<Option<String>, String> {
-    let mut limited = reader.take(MAX_MESSAGE_BYTES + 1);
+fn read_message(reader: impl BufRead, max_bytes: u64) -> Result<Option<String>, String> {
+    let mut limited = reader.take(max_bytes + 1);
     let mut buffer = Vec::new();
     limited
         .read_until(b'\n', &mut buffer)
@@ -197,10 +201,8 @@ fn read_message(reader: impl BufRead) -> Result<Option<String>, String> {
     if buffer.is_empty() {
         return Ok(None);
     }
-    if buffer.len() as u64 > MAX_MESSAGE_BYTES {
-        return Err(format!(
-            "message too large (limit {MAX_MESSAGE_BYTES} bytes)"
-        ));
+    if buffer.len() as u64 > max_bytes {
+        return Err(format!("message too large (limit {max_bytes} bytes)"));
     }
     String::from_utf8(buffer)
         .map(Some)
@@ -292,10 +294,21 @@ fn remove_stale_socket(socket: &Path) -> Result<(), IpcError> {
             ),
         });
     }
-    if UnixStream::connect(socket).is_ok() {
-        return Err(IpcError::AlreadyRunning {
-            socket: socket.to_path_buf(),
-        });
+    // Only "connection refused" proves nobody is listening. Other failures (a full
+    // backlog, a permission error) can happen with a live daemon, whose socket must stay.
+    match UnixStream::connect(socket) {
+        Ok(_) => {
+            return Err(IpcError::AlreadyRunning {
+                socket: socket.to_path_buf(),
+            });
+        }
+        Err(refused) if refused.kind() == io::ErrorKind::ConnectionRefused => {}
+        Err(probe_error) => {
+            return Err(IpcError::Io {
+                path: socket.to_path_buf(),
+                source: probe_error,
+            });
+        }
     }
     fs::remove_file(socket).map_err(|source| IpcError::Io {
         path: socket.to_path_buf(),
@@ -335,7 +348,7 @@ pub fn send_request(socket: &Path, request: &Request) -> Result<Response, IpcErr
 
     write_message(&mut stream, request).map_err(io_error)?;
 
-    let answer = read_message(BufReader::new(&stream))
+    let answer = read_message(BufReader::new(&stream), MAX_RESPONSE_BYTES)
         .map_err(IpcError::Protocol)?
         .ok_or_else(|| {
             IpcError::Protocol("daemon closed the connection without answering".into())
@@ -546,6 +559,18 @@ mod tests {
     }
 
     #[test]
+    fn request_larger_than_request_limit_is_rejected() {
+        let huge_request = format!("{}\n", "x".repeat(MAX_REQUEST_BYTES as usize + 1));
+
+        let response = serve_line(&huge_request, &FakeBackend::default());
+
+        assert!(
+            matches!(&response, Response::Error { message } if message.contains("too large")),
+            "got {response:?}"
+        );
+    }
+
+    #[test]
     fn empty_connection_is_ignored_without_response() {
         let mut output = Vec::new();
 
@@ -559,7 +584,7 @@ mod tests {
         // An endless stream with no newline: reading it fully would never finish.
         let endless = io::repeat(b'x');
 
-        let message = read_message(BufReader::new(endless)).unwrap_err();
+        let message = read_message(BufReader::new(endless), MAX_REQUEST_BYTES).unwrap_err();
 
         assert!(message.contains("too large"), "got: {message}");
     }
