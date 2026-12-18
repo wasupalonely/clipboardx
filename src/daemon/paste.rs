@@ -252,27 +252,34 @@ impl X11Session {
     }
 
     fn keycodes_for(&self, keysyms: &[Keysym]) -> Result<Vec<Keycode>, String> {
-        let setup = self.connection.setup();
-        let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
-        let mapping = self
-            .connection
-            .get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)
-            .map_err(|request_error| request_error.to_string())?
-            .reply()
-            .map_err(|reply_error| reply_error.to_string())?;
-        keysyms
-            .iter()
-            .map(|keysym| {
-                keycode_for(
-                    *keysym,
-                    min_keycode,
-                    mapping.keysyms_per_keycode,
-                    &mapping.keysyms,
-                )
-                .ok_or_else(|| format!("no key on this keyboard produces keysym {keysym:#x}"))
-            })
-            .collect()
+        keycodes_on_keyboard(&self.connection, keysyms)
     }
+}
+
+/// The keycodes that produce `keysyms` on the current keyboard layout, in order.
+pub(crate) fn keycodes_on_keyboard(
+    connection: &RustConnection,
+    keysyms: &[Keysym],
+) -> Result<Vec<Keycode>, String> {
+    let setup = connection.setup();
+    let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
+    let mapping = connection
+        .get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)
+        .map_err(|request_error| request_error.to_string())?
+        .reply()
+        .map_err(|reply_error| reply_error.to_string())?;
+    keysyms
+        .iter()
+        .map(|keysym| {
+            keycode_for(
+                *keysym,
+                min_keycode,
+                mapping.keysyms_per_keycode,
+                &mapping.keysyms,
+            )
+            .ok_or_else(|| format!("no key on this keyboard produces keysym {keysym:#x}"))
+        })
+        .collect()
 }
 
 #[cfg(test)]

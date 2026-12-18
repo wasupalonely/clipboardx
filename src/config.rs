@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use crate::keys::{InvalidSetting, PickerCommand, PickerKeys};
+use crate::keys::{
+    InvalidSetting, KeyBinding, PickerCommand, PickerKeys, check_global_binding, parse_binding,
+};
 
 /// Commented config written on first run; also the source of truth for defaults.
 pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
@@ -36,6 +38,9 @@ const DEFAULT_SECRET_TTL_SECONDS: u64 = 30;
 pub(crate) struct Config {
     /// What each key does inside the picker (terminal and window alike).
     pub picker_keys: PickerKeys,
+    /// The global hotkey the daemon registers to open the picker window; `None` when
+    /// the user turned it off.
+    pub open_picker: Option<KeyBinding>,
     pub max_entries: usize,
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
@@ -172,6 +177,7 @@ struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawKeys {
+    open_picker: Option<String>,
     paste: Option<OneOrMany>,
     copy_only: Option<OneOrMany>,
     up: Option<OneOrMany>,
@@ -196,7 +202,24 @@ impl OneOrMany {
     }
 }
 
+const DEFAULT_OPEN_PICKER: &str = "Super+Shift+V";
+
 impl RawKeys {
+    /// Missing means the default hotkey; an empty string turns it off.
+    fn open_picker(&self) -> Result<Option<KeyBinding>, InvalidSetting> {
+        let text = self.open_picker.as_deref().unwrap_or(DEFAULT_OPEN_PICKER);
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let invalid = |message| InvalidSetting {
+            setting: "keys.open_picker".into(),
+            message,
+        };
+        let binding = parse_binding(text).map_err(invalid)?;
+        check_global_binding(&binding).map_err(invalid)?;
+        Ok(Some(binding))
+    }
+
     fn picker_keys(self) -> Result<PickerKeys, InvalidSetting> {
         let configured = [
             (PickerCommand::Paste, self.paste),
@@ -264,6 +287,7 @@ impl Default for RawSecrets {
 pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
     let raw: RawConfig = toml::from_str(toml_text).map_err(ParseError::Toml)?;
     let mut warnings = Vec::new();
+    let open_picker = raw.keys.open_picker().map_err(ParseError::Invalid)?;
     let picker_keys = raw.keys.picker_keys().map_err(ParseError::Invalid)?;
 
     let max_entries = clamp_setting(
@@ -300,6 +324,7 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
 
     let config = Config {
         picker_keys,
+        open_picker,
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
         max_image_bytes: to_usize(max_image_size_kb * 1_024),
@@ -392,6 +417,7 @@ mod tests {
     fn defaults() -> Config {
         Config {
             picker_keys: PickerKeys::default(),
+            open_picker: parse_binding("Super+Shift+V").ok(),
             max_entries: 100,
             max_entry_bytes: 1_024 * 1_024,
             max_image_bytes: 5_120 * 1_024,
@@ -474,6 +500,7 @@ mod tests {
             loaded.config,
             Config {
                 picker_keys: PickerKeys::default(),
+                open_picker: parse_binding("Super+Shift+V").ok(),
                 max_entries: 500,
                 max_entry_bytes: 64 * 1_024,
                 max_image_bytes: 5_120 * 1_024,
@@ -563,6 +590,45 @@ mod tests {
         assert_eq!(
             parse_error.to_string(),
             "keys.close: `Ctrl+U` is already bound to keys.clear_search"
+        );
+    }
+
+    #[test]
+    fn open_picker_hotkey_defaults_to_super_shift_v() {
+        let config = parse("").unwrap().config;
+
+        assert_eq!(
+            config.open_picker.map(|binding| binding.to_string()),
+            Some("Super+Shift+V".to_owned())
+        );
+    }
+
+    #[test]
+    fn open_picker_hotkey_can_be_changed_or_disabled() {
+        let custom = parse("[keys]\nopen_picker = \"ctrl+alt+h\"\n")
+            .unwrap()
+            .config;
+        let disabled = parse("[keys]\nopen_picker = \"\"\n").unwrap().config;
+
+        assert_eq!(
+            custom.open_picker.map(|binding| binding.to_string()),
+            Some("Ctrl+Alt+H".to_owned())
+        );
+        assert_eq!(disabled.open_picker, None);
+    }
+
+    #[test]
+    fn invalid_open_picker_hotkey_names_the_setting() {
+        let unparsable = parse("[keys]\nopen_picker = \"Super+\"\n").unwrap_err();
+        let typing = parse("[keys]\nopen_picker = \"Shift+V\"\n").unwrap_err();
+
+        assert_eq!(
+            unparsable.to_string(),
+            "keys.open_picker: missing key after `Super+`"
+        );
+        assert_eq!(
+            typing.to_string(),
+            "keys.open_picker: `Shift+V` would be taken from every program; add Ctrl, Alt or Super"
         );
     }
 

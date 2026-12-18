@@ -33,11 +33,17 @@ watch_interval_ms = 100
 ttl_seconds = 30
 
 [keys]
+# Global hotkey that opens the picker window from any program. The daemon registers
+# it, so it works on any X11 desktop without setting it up there. It needs Ctrl, Alt
+# or Super (F1 to F12 may go alone). If another program already uses it, the daemon
+# says so and keeps running. An empty value, open_picker = "", turns it off.
+open_picker = "Super+Shift+V"
+
 # Keys inside the picker, the same in the window and in the terminal.
 # Each setting takes one key or a list: paste = "Enter", up = ["Up", "Ctrl+P"].
 # An empty list, such as copy_only = [], leaves that command without a key.
 #
-# Write a key as Modifier+...+Key. Modifiers: Ctrl, Alt, Shift.
+# Write a key as Modifier+...+Key. Modifiers: Ctrl, Alt, Shift (and Super for open_picker).
 # Keys: a-z, 0-9, Enter, Esc, Tab, Space, Backspace, Delete, Insert, Home, End,
 # PageUp, PageDown, Up, Down, Left, Right, F1 to F12.
 # Letters, digits and Space need Ctrl: without it they type into the search.

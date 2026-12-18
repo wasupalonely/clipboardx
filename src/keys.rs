@@ -178,6 +178,19 @@ pub(crate) fn check_picker_binding(binding: &KeyBinding) -> Result<(), String> {
     Ok(())
 }
 
+/// Rules for the global hotkey the daemon takes from every program: it needs Ctrl,
+/// Alt or Super (a function key may go alone), or it would steal plain typing.
+pub(crate) fn check_global_binding(binding: &KeyBinding) -> Result<(), String> {
+    let modifiers = binding.modifiers;
+    let strong_modifier = modifiers.ctrl || modifiers.alt || modifiers.super_key;
+    if strong_modifier || matches!(binding.key, Key::Function(_)) {
+        return Ok(());
+    }
+    Err(format!(
+        "`{binding}` would be taken from every program; add Ctrl, Alt or Super"
+    ))
+}
+
 impl fmt::Display for KeyBinding {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let modifiers = [
@@ -529,5 +542,27 @@ mod tests {
         assert_eq!(unparsable.message, "unknown key `Hyper` in `Ctrl+Hyper`");
         assert_eq!(typing.setting, "keys.down");
         assert!(typing.message.contains("would type into the search"));
+    }
+
+    #[test]
+    fn global_hotkeys_need_a_strong_modifier_unless_they_are_function_keys() {
+        for text in ["Super+Shift+V", "Ctrl+Alt+H", "Alt+Space", "F9", "Shift+F9"] {
+            let binding = parse_binding(text).unwrap();
+            assert_eq!(check_global_binding(&binding), Ok(()), "{text}");
+        }
+    }
+
+    #[test]
+    fn global_hotkeys_that_would_steal_typing_are_rejected() {
+        let reason = |text: &str| check_global_binding(&parse_binding(text).unwrap()).unwrap_err();
+
+        assert_eq!(
+            reason("Shift+V"),
+            "`Shift+V` would be taken from every program; add Ctrl, Alt or Super"
+        );
+        assert_eq!(
+            reason("Enter"),
+            "`Enter` would be taken from every program; add Ctrl, Alt or Super"
+        );
     }
 }

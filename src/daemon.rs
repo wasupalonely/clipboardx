@@ -10,6 +10,7 @@
 
 mod backend;
 mod expiry;
+mod hotkey;
 mod password_hint;
 mod paste;
 mod watcher;
@@ -28,6 +29,7 @@ use crate::config::{self, Config};
 use crate::domain::history::SizeLimits;
 use crate::domain::recorder::Recorder;
 use crate::ipc::server::SocketServer;
+use crate::keys::KeyBinding;
 use crate::paths;
 use crate::storage::image_store::ImageStore;
 use crate::storage::key_store::KeyringKeySource;
@@ -148,6 +150,7 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
         clipboard: Mutex::new(open_clipboard("serving copies")?),
     };
     let expiry_clipboard = open_clipboard("expiring secrets")?;
+    start_hotkey(config.open_picker);
     let expiry_recorder = Arc::clone(&recorder);
     let watcher = ClipboardWatcher {
         clipboard: open_clipboard("watching")?,
@@ -168,6 +171,20 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
 
     Master::new(watcher)
         .map_err(|monitor_error| format!("cannot start clipboard monitor: {monitor_error}"))
+}
+
+/// A hotkey that cannot be registered is reported and skipped: the history, the
+/// pickers and any shortcut set up in the desktop keep working without it.
+fn start_hotkey(binding: Option<KeyBinding>) {
+    let Some(binding) = binding else {
+        return;
+    };
+    match hotkey::start(binding) {
+        Ok(()) => println!("clipboardx: {binding} opens the picker"),
+        Err(hotkey_error) => eprintln!(
+            "[ warn ] cannot use {binding} (keys.open_picker) to open the picker: {hotkey_error}"
+        ),
+    }
 }
 
 /// Runs the daemon until the clipboard watcher stops.

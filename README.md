@@ -88,19 +88,25 @@ WantedBy=graphical-session.target
 Then run `systemctl --user enable --now clipboardx`. Its log is in
 `journalctl --user -u clipboardx`; after rebuilding, run `systemctl --user restart clipboardx`.
 
-### Open the picker with a keyboard shortcut (GNOME)
+### Open the picker with a keyboard shortcut
 
-Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts → add one with the command:
+While the daemon runs, `Super+Shift+V` opens the picker window from any program. The
+daemon registers the key itself, so it works on any X11 desktop without setting it up
+there. Change it or turn it off with `keys.open_picker` (see [Keys](#keys)); if another
+program already uses the key, the daemon log says so and everything else keeps working.
+
+To use your desktop's own shortcuts instead (for example to open the terminal picker),
+set `open_picker = ""` and add a custom shortcut there with one of these commands. On
+GNOME: Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts.
 
 ```sh
 /path/to/clipboardx gui
-# or, to use the terminal picker:
 gnome-terminal --title=clipboardx -- /path/to/clipboardx pick
 kitty --class clipboardx --title clipboardx /path/to/clipboardx pick
 ```
 
 Use absolute paths: shortcuts do not always see the `PATH` of your shell. `Super+V` is
-already taken by GNOME's notification list; `Super+Shift+V` is usually free.
+already taken by GNOME's notification list.
 
 ## Configuration
 
@@ -119,12 +125,17 @@ A misspelled setting stops the daemon with an error pointing at the line.
 
 ### Keys
 
-The `[keys]` section sets what each key does in the picker, in the window and in the
+`open_picker` is the global hotkey that opens the picker window (default
+`Super+Shift+V`; `""` turns it off). It needs `Ctrl`, `Alt` or `Super`, except `F1`–`F12`,
+so it never takes plain typing away from other programs.
+
+The rest of the `[keys]` section sets what each key does in the picker, in the window and in the
 terminal alike. Each setting takes one key or a list, and an empty list `[]` leaves a
 command without a key:
 
 ```toml
 [keys]
+open_picker = "Super+Shift+V"
 paste = "Enter"
 copy_only = "Alt+Enter"
 up = ["Up", "Ctrl+P"]
