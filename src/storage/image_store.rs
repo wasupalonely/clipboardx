@@ -12,12 +12,12 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops};
+use image::codecs::png::{PngDecoder, PngEncoder};
+use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, RgbaImage, imageops};
 
 use crate::domain::history::{EncodedImage, ImageInfo};
 use crate::domain::recorder::ImageFiles;
@@ -31,6 +31,8 @@ const THUMBNAIL_SUFFIX: &str = ".thumb.png";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 const IMAGE_ID_HEX_LEN: usize = 64;
 const RGBA_BYTES_PER_PIXEL: u64 = 4;
+/// Largest image file read back: above the 50 MB maximum of `history.max_image_size_kb`.
+const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) enum ImageError {
@@ -46,6 +48,7 @@ pub(crate) enum ImageError {
         height: usize,
     },
     Encode(image::ImageError),
+    Decode(image::ImageError),
 }
 
 impl fmt::Display for ImageError {
@@ -63,6 +66,7 @@ impl fmt::Display for ImageError {
                 write!(formatter, "image {width}×{height} is too large to process")
             }
             Self::Encode(source) => write!(formatter, "cannot encode image as PNG: {source}"),
+            Self::Decode(source) => write!(formatter, "cannot decode stored PNG: {source}"),
         }
     }
 }
@@ -71,7 +75,7 @@ impl std::error::Error for ImageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::InvalidDimensions { .. } | Self::TooLargeToProcess { .. } => None,
-            Self::Encode(source) => Some(source),
+            Self::Encode(source) | Self::Decode(source) => Some(source),
         }
     }
 }
@@ -93,10 +97,7 @@ pub(crate) fn encode_image(
     };
     // Checked before touching the pixels: encoding a giant screenshot would hold the
     // raw buffer, the PNG and the thumbnail in memory before the PNG size limit applies.
-    let expected_bytes = (width as u64)
-        .checked_mul(height as u64)
-        .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
-        .filter(|&raw_bytes| raw_bytes <= MAX_RAW_IMAGE_BYTES)
+    let expected_bytes = raw_rgba_bytes(width as u64, height as u64, MAX_RAW_IMAGE_BYTES)
         .ok_or(ImageError::TooLargeToProcess { width, height })?;
     let pixel_width = u32::try_from(width).map_err(|_| invalid())?;
     let pixel_height = u32::try_from(height).map_err(|_| invalid())?;
@@ -120,6 +121,47 @@ pub(crate) fn encode_image(
         },
         png,
         thumbnail_png,
+    })
+}
+
+/// Size of `width × height` RGBA pixels, or `None` when it overflows or exceeds `max_bytes`.
+fn raw_rgba_bytes(width: u64, height: u64, max_bytes: u64) -> Option<u64> {
+    width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
+        .filter(|&raw_bytes| raw_bytes <= max_bytes)
+}
+
+/// Raw RGBA pixels decoded from a stored PNG, ready for the clipboard.
+#[derive(Debug)]
+pub(crate) struct DecodedImage {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+/// Decodes a stored PNG back into RGBA pixels, refusing anything over the raw-size cap.
+pub(crate) fn decode_png(png: &[u8]) -> Result<DecodedImage, ImageError> {
+    decode_png_within(png, MAX_RAW_IMAGE_BYTES)
+}
+
+fn decode_png_within(png: &[u8], max_raw_bytes: u64) -> Result<DecodedImage, ImageError> {
+    let decoder = PngDecoder::new(Cursor::new(png)).map_err(ImageError::Decode)?;
+    // The header is enough to know the size: a small PNG can expand to gigabytes of
+    // pixels, so the cap is enforced before any pixel buffer is allocated.
+    let (width, height) = decoder.dimensions();
+    let too_large = ImageError::TooLargeToProcess {
+        width: width as usize,
+        height: height as usize,
+    };
+    raw_rgba_bytes(u64::from(width), u64::from(height), max_raw_bytes).ok_or(too_large)?;
+    let pixels = DynamicImage::from_decoder(decoder)
+        .map_err(ImageError::Decode)?
+        .into_rgba8();
+    Ok(DecodedImage {
+        width: width as usize,
+        height: height as usize,
+        rgba: pixels.into_raw(),
     })
 }
 
@@ -175,13 +217,7 @@ impl ImageStore {
     }
 
     fn file_path(&self, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
-        if !is_valid_image_id(image_id) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid image id {image_id:?}"),
-            ));
-        }
-        Ok(self.dir.join(format!("{image_id}{suffix}")))
+        image_file_path(&self.dir, image_id, suffix)
     }
 
     /// Writes both files of `image`. Writing an image that is already stored does nothing.
@@ -240,6 +276,56 @@ impl ImageFiles for ImageStore {
     fn remove_orphans(&self, referenced: &HashSet<&str>) -> io::Result<usize> {
         ImageStore::remove_orphans(self, referenced)
     }
+}
+
+/// Reads the thumbnail of `image_id` without creating or changing anything, so the
+/// picker can preview images while leaving the daemon's data directory untouched.
+pub(crate) fn read_thumbnail(images_dir: &Path, image_id: &str) -> io::Result<Vec<u8>> {
+    read_image_file(&image_file_path(images_dir, image_id, THUMBNAIL_SUFFIX)?)
+}
+
+/// Reads the full-resolution PNG of `image_id`, read-only like `read_thumbnail`.
+pub(crate) fn read_full_image(images_dir: &Path, image_id: &str) -> io::Result<Vec<u8>> {
+    read_image_file(&image_file_path(images_dir, image_id, FULL_SUFFIX)?)
+}
+
+/// Ids are validated before they become file names, so a tampered row cannot escape `dir`.
+fn image_file_path(dir: &Path, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
+    if !is_valid_image_id(image_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid image id {image_id:?}"),
+        ));
+    }
+    Ok(dir.join(format!("{image_id}{suffix}")))
+}
+
+/// `O_NOFOLLOW` refuses a symlink planted under the image name, and the size check keeps
+/// a file swapped in by someone else from being read into memory whole.
+fn read_image_file(path: &Path) -> io::Result<Vec<u8>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is larger than {MAX_IMAGE_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut contents = Vec::new();
+    file.take(MAX_IMAGE_FILE_BYTES).read_to_end(&mut contents)?;
+    Ok(contents)
 }
 
 fn is_valid_image_id(image_id: &str) -> bool {
@@ -475,5 +561,102 @@ mod tests {
         assert!(!store.full_path(&orphan.info.id).unwrap().exists());
         assert!(!store.thumbnail_path(&orphan.info.id).unwrap().exists());
         assert!(!leftover.exists());
+    }
+
+    #[test]
+    fn read_thumbnail_returns_the_stored_thumbnail_bytes() {
+        let (_scratch, store) = open_store();
+        let image = test_image(600, 300, 5);
+        store.write(&image).unwrap();
+
+        let thumbnail = read_thumbnail(&store.dir, &image.info.id).unwrap();
+
+        assert_eq!(thumbnail, image.thumbnail_png);
+    }
+
+    #[test]
+    fn read_full_image_returns_the_stored_png_bytes() {
+        let (_scratch, store) = open_store();
+        let image = test_image(3, 3, 5);
+        store.write(&image).unwrap();
+
+        assert_eq!(
+            read_full_image(&store.dir, &image.info.id).unwrap(),
+            image.png
+        );
+    }
+
+    #[test]
+    fn reading_refuses_a_symlink_planted_under_the_image_name() {
+        let (scratch, store) = open_store();
+        let victim = scratch.path().join("victim.png");
+        fs::write(&victim, b"secret").unwrap();
+        let image_id = "ab".repeat(32);
+        std::os::unix::fs::symlink(&victim, store.thumbnail_path(&image_id).unwrap()).unwrap();
+        std::os::unix::fs::symlink(&victim, store.full_path(&image_id).unwrap()).unwrap();
+
+        assert!(read_thumbnail(&store.dir, &image_id).is_err());
+        assert!(read_full_image(&store.dir, &image_id).is_err());
+    }
+
+    #[test]
+    fn reading_refuses_invalid_ids() {
+        let (_scratch, store) = open_store();
+
+        let refused = read_thumbnail(&store.dir, "../../etc/passwd").unwrap_err();
+
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert!(read_full_image(&store.dir, &"A".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn reading_never_creates_a_missing_images_directory() {
+        let scratch = tempfile::tempdir().unwrap();
+        let images_dir = scratch.path().join("clipboardx").join("images");
+
+        let missing = read_thumbnail(&images_dir, &"ab".repeat(32)).unwrap_err();
+
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!scratch.path().join("clipboardx").exists());
+    }
+
+    #[test]
+    fn decode_png_round_trips_to_the_original_rgba() {
+        let rgba: Vec<u8> = (0..3 * 2 * 4).map(|value| (value * 10) as u8).collect();
+        let encoded = encode_image(3, 2, rgba.clone()).unwrap();
+
+        let decoded = decode_png(&encoded.png).unwrap();
+
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(decoded.rgba, rgba);
+        // Same pixels → same id, so the watcher dedups the re-copied image.
+        assert_eq!(
+            blake3::hash(&decoded.rgba).to_hex().to_string(),
+            encoded.info.id
+        );
+    }
+
+    #[test]
+    fn decode_png_refuses_images_over_the_raw_size_cap() {
+        let encoded = test_image(4, 4, 1);
+
+        let refused = decode_png_within(&encoded.png, 4 * 4 * 4 - 1);
+
+        assert!(matches!(
+            refused,
+            Err(ImageError::TooLargeToProcess {
+                width: 4,
+                height: 4
+            })
+        ));
+        assert!(decode_png_within(&encoded.png, 4 * 4 * 4).is_ok());
+    }
+
+    #[test]
+    fn decode_png_rejects_garbage() {
+        assert!(matches!(
+            decode_png(b"not a png"),
+            Err(ImageError::Decode(_))
+        ));
     }
 }

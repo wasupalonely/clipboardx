@@ -48,6 +48,10 @@ pub(crate) struct WireEntry {
     pub copied_at_ms: i64,
     /// Detected from the full content, not the preview.
     pub kind: ContentKind,
+    /// Pixel hash naming the image files on disk, so the picker can show the thumbnail.
+    /// Absent for text; optional on the wire so older peers still parse each other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
 }
 
 /// Hex identifier of a copied text.
@@ -74,15 +78,16 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
             size_bytes: text.len(),
             copied_at_ms,
             kind: classify(text),
+            image_id: None,
         },
-        // Images get a dedicated kind and preview over the socket in a later step;
-        // until then they travel as a textual summary.
+        // The summary doubles as the searchable text, so "image" finds every picture.
         EntryContent::Image(image) => WireEntry {
             id: content_id(&entry.content),
             preview: image.summary(),
             size_bytes: image.png_bytes,
             copied_at_ms,
-            kind: ContentKind::Text,
+            kind: ContentKind::Image,
+            image_id: Some(image.id.clone()),
         },
     }
 }
@@ -138,6 +143,7 @@ pub(crate) mod tests {
             size_bytes: content.len(),
             copied_at_ms,
             kind: classify(content),
+            image_id: None,
         }
     }
 
@@ -149,7 +155,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn wire_entry_summarizes_image_entries() {
+    fn wire_entry_sends_image_kind_and_file_id_for_image_entries() {
         let image = crate::domain::history::ImageInfo {
             id: "ab".repeat(32),
             width: 1920,
@@ -171,7 +177,8 @@ pub(crate) mod tests {
                 preview: "image 1920×1080".into(),
                 size_bytes: 123_456,
                 copied_at_ms: 42,
-                kind: ContentKind::Text,
+                kind: ContentKind::Image,
+                image_id: Some(image.id.clone()),
             }
         );
         assert_ne!(wired.id, entry_id(&image.id));
@@ -217,6 +224,18 @@ pub(crate) mod tests {
         assert_ne!(entry_id("a"), entry_id("b"));
         assert_eq!(entry_id("a").len(), 64);
         assert!(entry_id("a").chars().all(|digit| digit.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn text_entries_omit_image_id_on_the_wire_and_parse_without_it() {
+        let text_entry = wire("hello", 7);
+        let json = serde_json::to_string(&text_entry).unwrap();
+
+        assert!(!json.contains("image_id"));
+        assert_eq!(
+            serde_json::from_str::<WireEntry>(&json).unwrap(),
+            text_entry
+        );
     }
 
     #[test]

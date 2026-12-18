@@ -5,6 +5,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::domain::content_kind::ContentKind;
 use crate::ipc::protocol::WireEntry;
 
 /// Longer queries add nothing to a fuzzy search, and each keystroke re-scores every
@@ -68,6 +69,15 @@ impl PickerState {
     pub fn selected_entry(&self) -> Option<&WireEntry> {
         let entry_index = *self.matches.get(self.selected)?;
         self.entries.get(entry_index)
+    }
+
+    /// Image file id of the highlighted entry, when it is an image.
+    pub fn selected_image_id(&self) -> Option<&str> {
+        let entry = self.selected_entry()?;
+        if entry.kind != ContentKind::Image {
+            return None;
+        }
+        entry.image_id.as_deref()
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
@@ -161,6 +171,18 @@ mod tests {
             size_bytes: content.len(),
             copied_at_ms: 0,
             kind: crate::domain::content_kind::classify(content),
+            image_id: None,
+        }
+    }
+
+    fn image_entry(image_id: &str) -> WireEntry {
+        WireEntry {
+            id: format!("wire-{image_id}"),
+            preview: "image 4×2".into(),
+            size_bytes: 100,
+            copied_at_ms: 0,
+            kind: crate::domain::content_kind::ContentKind::Image,
+            image_id: Some(image_id.into()),
         }
     }
 
@@ -361,5 +383,28 @@ mod tests {
 
         assert_eq!(state.selected_index(), None);
         assert_eq!(state.total_count(), 0);
+    }
+
+    #[test]
+    fn selected_image_id_is_only_set_for_image_entries() {
+        let mut state = PickerState::new(vec![image_entry("pixels"), entry("text")]);
+
+        assert_eq!(state.selected_image_id(), Some("pixels"));
+
+        press(&mut state, KeyCode::Down);
+        assert_eq!(state.selected_image_id(), None);
+    }
+
+    #[test]
+    fn image_entries_are_found_by_their_preview_and_chosen_by_wire_id() {
+        let mut state = PickerState::new(vec![entry("notes"), image_entry("pixels")]);
+
+        type_text(&mut state, "image");
+
+        assert_eq!(state.match_count(), 1);
+        assert_eq!(
+            press(&mut state, KeyCode::Enter),
+            PickerAction::Choose("wire-pixels".into())
+        );
     }
 }

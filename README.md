@@ -2,10 +2,10 @@
 
 A fast, private clipboard history for Linux (X11), written in Rust.
 
-- Records every text you copy, deduplicated, newest first.
+- Records every text and image you copy, deduplicated, newest first.
 - Fuzzy search: typing `jsnfmt` finds `json format`.
 - Detects the type of each entry and shows an icon: 📝 text, 📦 JSON, 🔗 URL, 🎨 color
-  (with a swatch), 📁 path, 💻 code.
+  (with a swatch), 📁 path, 💻 code, 📷 image.
 - History survives restarts, stored in a database only your user can read.
 
 ## Usage
@@ -27,6 +27,12 @@ makes it case-sensitive. Search looks at the first 1 KB of each entry.
 
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
 entry back to the clipboard, `Ctrl+U` to clear the search, `Esc` to quit. Then paste with `Ctrl+V`.
+
+Images show up as `📷 image 1920×1080` (search for `image` to list them all). When one is
+selected, the preview pane shows its thumbnail: as a real picture in terminals that support
+the Kitty, Sixel or iTerm2 graphics protocols (Kitty, WezTerm, Konsole, foot, iTerm2…), and
+as colored unicode half-blocks elsewhere, such as GNOME Terminal. `Enter` on an image copies
+the image itself, ready to paste into any program that accepts pictures.
 
 | Command | What it does |
 |---|---|

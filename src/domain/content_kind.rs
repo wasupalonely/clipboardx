@@ -14,6 +14,8 @@ pub(crate) enum ContentKind {
     Color,
     Path,
     Code,
+    /// Never returned by `classify`: images are known from how they were captured.
+    Image,
 }
 
 impl ContentKind {
@@ -26,6 +28,9 @@ impl ContentKind {
             Self::Color => "🎨",
             Self::Path => "📁",
             Self::Code => "💻",
+            // U+1F4F7 is double width on its own; emoji that need U+FE0F to become
+            // wide render as one column in many terminals and break the alignment.
+            Self::Image => "📷",
         }
     }
 
@@ -37,6 +42,7 @@ impl ContentKind {
             Self::Color => "color",
             Self::Path => "path",
             Self::Code => "code",
+            Self::Image => "image",
         }
     }
 }
@@ -287,9 +293,17 @@ mod tests {
             ContentKind::Color,
             ContentKind::Path,
             ContentKind::Code,
+            ContentKind::Image,
         ] {
             assert!(!kind.icon().is_empty());
             assert!(!kind.label().is_empty());
         }
+    }
+
+    #[test]
+    fn image_kind_has_camera_icon_without_variation_selector() {
+        assert_eq!(ContentKind::Image.icon(), "📷");
+        assert!(!ContentKind::Image.icon().contains('\u{FE0F}'));
+        assert_eq!(ContentKind::Image.label(), "image");
     }
 }

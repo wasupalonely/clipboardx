@@ -8,8 +8,9 @@ use std::process::ExitCode;
 
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui_image::picker::Picker;
 
-use self::render::render;
+use self::render::{ThumbnailCache, render};
 use self::state::{PickerAction, PickerState};
 use crate::config::MAX_ENTRIES_RANGE;
 use crate::ipc::client;
@@ -35,7 +36,10 @@ pub fn run() -> ExitCode {
     }
 
     let mut state = PickerState::new(entries);
-    let chosen_id = match ratatui::run(|terminal| event_loop(terminal, &mut state)) {
+    let chosen_id = match ratatui::run(|terminal| {
+        let mut thumbnails = ThumbnailCache::new(paths::images_dir(), detect_graphics());
+        event_loop(terminal, &mut state, &mut thumbnails)
+    }) {
         Ok(chosen_id) => chosen_id,
         Err(terminal_error) => {
             eprintln!("terminal error: {terminal_error}");
@@ -58,13 +62,22 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Asks the terminal which image protocol it speaks (Kitty, Sixel, iTerm2).
+/// The query writes escape codes and reads the reply from stdin, so it must run after
+/// raw mode is on and before the first key is read. Terminals that answer nothing
+/// useful, such as GNOME Terminal, get unicode half-blocks instead.
+fn detect_graphics() -> Picker {
+    Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+}
+
 /// Returns the chosen entry id, or `None` if the user quit.
 fn event_loop(
     terminal: &mut DefaultTerminal,
     state: &mut PickerState,
+    thumbnails: &mut ThumbnailCache,
 ) -> io::Result<Option<String>> {
     loop {
-        terminal.draw(|frame| render(frame, state))?;
+        terminal.draw(|frame| render(frame, state, thumbnails))?;
 
         let Event::Key(key) = event::read()? else {
             continue;

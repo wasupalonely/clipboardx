@@ -10,6 +10,7 @@
 mod backend;
 mod watcher;
 
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -25,9 +26,6 @@ use crate::ipc::server::SocketServer;
 use crate::paths;
 use crate::storage::image_store::ImageStore;
 use crate::storage::sqlite_store::SqliteStore;
-
-/// Image files live next to the database, in their own private directory.
-const IMAGES_DIR_NAME: &str = "images";
 
 /// The recorder wired to the real adapters: SQLite rows and on-disk image files.
 type DaemonRecorder = Recorder<SqliteStore, ImageStore>;
@@ -56,13 +54,12 @@ fn load_config() -> Result<Config, String> {
     Ok(loaded.config)
 }
 
-fn open_recorder(config: &Config) -> Result<DaemonRecorder, String> {
+fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, String> {
     let db_path = paths::history_db()
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
 
     let store = SqliteStore::open(&db_path).map_err(|store_error| store_error.to_string())?;
-    let images_dir = db_path.with_file_name(IMAGES_DIR_NAME);
-    let images = ImageStore::open(&images_dir).map_err(|store_error| store_error.to_string())?;
+    let images = ImageStore::open(images_dir).map_err(|store_error| store_error.to_string())?;
     let limits = SizeLimits {
         max_text_bytes: config.max_entry_bytes,
         max_image_bytes: config.max_image_bytes,
@@ -104,7 +101,9 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     let config = load_config()?;
     // Bind first: if another daemon is running, stop before touching the database.
     let server = bind_socket()?;
-    let recorder: SharedRecorder = Arc::new(Mutex::new(open_recorder(&config)?));
+    let images_dir = paths::images_dir()
+        .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
+    let recorder: SharedRecorder = Arc::new(Mutex::new(open_recorder(&config, &images_dir)?));
 
     let open_clipboard = |purpose: &str| {
         Clipboard::new()
@@ -112,6 +111,7 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     };
     let backend = HistoryBackend {
         recorder: Arc::clone(&recorder),
+        images_dir,
         clipboard: Mutex::new(open_clipboard("serving copies")?),
     };
     let watcher = ClipboardWatcher {
