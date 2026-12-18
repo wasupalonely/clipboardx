@@ -212,6 +212,17 @@ mod tests {
     }
 
     #[test]
+    fn rows_spaced_by_egui_item_spacing_stay_visible_far_down_the_list() {
+        // 26 px rows plus egui's 3 px spacing: row 11 spans 319..348 in a 300 px view.
+        let stride = 26.0 + 3.0;
+
+        let offset = scroll_to_show_row(11, stride, 0.0, 300.0);
+
+        assert_eq!(offset, 48.0);
+        assert!(11.0 * stride >= offset && 12.0 * stride <= offset + 300.0);
+    }
+
+    #[test]
     fn rows_already_visible_do_not_scroll() {
         assert_eq!(scroll_to_show_row(3, 20.0, 40.0, 100.0), 40.0);
     }

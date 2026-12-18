@@ -41,8 +41,9 @@ pub(crate) enum Content {
 pub(crate) struct PickerWindow {
     socket: PathBuf,
     content: Content,
-    /// Decoded thumbnails, or why one could not be loaded, by entry id.
-    thumbnails: HashMap<String, Result<TextureHandle, String>>,
+    /// Decoded thumbnails by entry id. Failures are not kept, so a passing IPC error
+    /// is retried on the next repaint.
+    thumbnails: HashMap<String, TextureHandle>,
     focus: FocusTracker,
     /// Set when a choice failed, so the window stays open and says why.
     error: Option<String>,
@@ -100,11 +101,11 @@ impl PickerWindow {
 
     fn thumbnail(&mut self, ctx: &egui::Context, entry_id: &str) -> Result<TextureHandle, String> {
         if let Some(cached) = self.thumbnails.get(entry_id) {
-            return cached.clone();
+            return Ok(cached.clone());
         }
-        let loaded = load_thumbnail(ctx, &self.socket, entry_id);
+        let loaded = load_thumbnail(ctx, &self.socket, entry_id)?;
         self.thumbnails.insert(entry_id.to_owned(), loaded.clone());
-        loaded
+        Ok(loaded)
     }
 }
 
@@ -178,8 +179,10 @@ impl PickerWindow {
             .id_salt("history")
             .auto_shrink([false, false]);
         if let Some(row) = selected.filter(|_| selected != self.drawn_selection) {
+            // `show_rows` puts item spacing between rows, so that is the real row stride.
+            let row_stride = ROW_HEIGHT + ui.spacing().item_spacing.y;
             let offset =
-                scroll_to_show_row(row, ROW_HEIGHT, self.list_offset, self.list_view_height);
+                scroll_to_show_row(row, row_stride, self.list_offset, self.list_view_height);
             scroll = scroll.vertical_scroll_offset(offset);
         }
         self.drawn_selection = selected;
