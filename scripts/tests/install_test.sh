@@ -108,6 +108,16 @@ uninstall_removes_binary_and_unit_but_keeps_history_and_config() {
     assert_contains "$scratch/out.txt" "history and settings were kept"
 }
 
+uninstall_still_removes_the_binary_when_systemd_is_unreachable() {
+    bash "$scratch/package/install.sh" > /dev/null
+    printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/systemctl"
+
+    bash "$scratch/package/install.sh" --uninstall > /dev/null 2>&1 || true
+
+    assert_no_file "$HOME/.local/bin/clipboardx"
+    assert_no_file "$HOME/.config/systemd/user/clipboardx.service"
+}
+
 uninstalling_twice_is_not_an_error() {
     bash "$scratch/package/install.sh" --uninstall > /dev/null
 }
@@ -136,6 +146,7 @@ run_case "warns when ~/.local/bin is not on PATH" warns_when_the_bin_directory_i
 run_case "warns about Wayland sessions" warns_about_wayland_sessions
 run_case "reinstalling replaces the binary" reinstalling_replaces_the_binary
 run_case "uninstall keeps history and config" uninstall_removes_binary_and_unit_but_keeps_history_and_config
+run_case "uninstall without systemd removes the binary" uninstall_still_removes_the_binary_when_systemd_is_unreachable
 run_case "uninstalling twice is not an error" uninstalling_twice_is_not_an_error
 run_case "unknown option is refused" unknown_option_is_refused
 run_case "missing binary is refused" missing_binary_is_refused_before_installing_anything

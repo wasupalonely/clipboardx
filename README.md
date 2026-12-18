@@ -44,6 +44,11 @@ This puts the binary in `~/.local/bin` and starts the daemon now and at every lo
 (systemd user service). Run `./install.sh` again from a newer tarball to upgrade, and
 `./install.sh --uninstall` to remove it.
 
+Starting at login relies on your desktop activating systemd's
+`graphical-session.target`, as GNOME and KDE Plasma do. With a bare window manager
+(started with `startx`, for example), run `clipboardx daemon &` from your session's
+startup file instead.
+
 Either way, removing clipboardx keeps your history and settings in
 `~/.local/share/clipboardx` and `~/.config/clipboardx`; delete those folders to erase them.
 

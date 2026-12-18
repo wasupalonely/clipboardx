@@ -31,7 +31,7 @@ release_binary() {
 build_tarball() {
     local binary="$1" staging="$2"
     local name="clipboardx-$version-x86_64-linux"
-    mkdir -p "$staging/$name"
+    install -d -m 755 "$staging/$name"
     install -m 755 "$binary" "$staging/$name/clipboardx"
     install -m 755 "$repo_root/scripts/install.sh" "$staging/$name/install.sh"
     install -m 644 "$repo_root/README.md" "$staging/$name/README.md"

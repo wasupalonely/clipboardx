@@ -71,12 +71,15 @@ install() {
 }
 
 uninstall() {
-    if [[ -f "$unit" ]]; then
-        systemctl --user disable --now "$service" || true
-        rm -f "$unit"
-        systemctl --user daemon-reload
-    fi
+    # Files go first and systemd failures are only reported, so an unreachable user
+    # bus (an ssh session, for example) never leaves half of clipboardx behind.
     rm -f "$binary"
+    if [[ -f "$unit" ]]; then
+        systemctl --user disable --now "$service" \
+            || echo "note: could not stop the service; it stops at your next logout." >&2
+        rm -f "$unit"
+        systemctl --user daemon-reload || true
+    fi
     echo "clipboardx removed; your history and settings were kept in"
     echo "  ~/.local/share/clipboardx and ~/.config/clipboardx"
 }
