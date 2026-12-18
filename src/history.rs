@@ -1,7 +1,7 @@
 //! In-memory clipboard history: keeps the most recent entries, newest first.
 
 use std::collections::VecDeque;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// A single captured clipboard value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,23 @@ impl History {
     pub fn iter(&self) -> impl Iterator<Item = &ClipboardEntry> {
         self.entries.iter()
     }
+}
+
+/// Stable fingerprint of a clipboard value, used to deduplicate and to identify entries.
+pub fn content_hash(content: &str) -> [u8; 32] {
+    *blake3::hash(content.as_bytes()).as_bytes()
+}
+
+/// Milliseconds since the Unix epoch; times before 1970 become 0.
+pub fn to_unix_millis(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map(|since_epoch| i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Inverse of `to_unix_millis`; negative values become the epoch.
+pub fn from_unix_millis(millis: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
 }
 
 /// Builds a single-line preview of at most `max_chars` characters.

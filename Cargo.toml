@@ -10,6 +10,7 @@ clipboard-master = "4"
 libc = "0.2.191"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 toml = "1.2.3"
 
 [dev-dependencies]

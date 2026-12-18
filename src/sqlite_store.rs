@@ -14,11 +14,13 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::history::ClipboardEntry;
+use crate::history::{ClipboardEntry, content_hash, from_unix_millis, to_unix_millis};
 use crate::recorder::HistoryStore;
 
 /// Bump when the schema changes, and add the matching step to `migrate`.
@@ -167,20 +169,6 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
     // Dropping an uncommitted transaction rolls it back, so a failed step leaves no half schema.
     transaction.commit()?;
     Ok(())
-}
-
-fn content_hash(content: &str) -> [u8; 32] {
-    *blake3::hash(content.as_bytes()).as_bytes()
-}
-
-fn to_unix_millis(time: SystemTime) -> i64 {
-    time.duration_since(UNIX_EPOCH)
-        .map(|since_epoch| i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0)
-}
-
-fn from_unix_millis(millis: i64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
 }
 
 fn to_sql_limit(count: usize) -> i64 {

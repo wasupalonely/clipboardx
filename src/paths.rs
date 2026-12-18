@@ -14,6 +14,20 @@ pub fn config_file() -> Option<PathBuf> {
     app_file("XDG_CONFIG_HOME", ".config", "config.toml")
 }
 
+/// `$XDG_RUNTIME_DIR/clipboardx/daemon.sock`. There is no fallback: the runtime dir is
+/// per-user, private and wiped at logout, which is exactly what a socket needs.
+pub fn daemon_socket() -> Option<PathBuf> {
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    socket_in(&runtime_dir)
+}
+
+fn socket_in(runtime_dir: &str) -> Option<PathBuf> {
+    let runtime_dir = PathBuf::from(runtime_dir);
+    runtime_dir
+        .is_absolute()
+        .then(|| runtime_dir.join(APP_DIR).join("daemon.sock"))
+}
+
 fn app_file(xdg_variable: &str, home_fallback: &str, file_name: &str) -> Option<PathBuf> {
     let xdg_value = std::env::var(xdg_variable).ok();
     let home = std::env::var("HOME").ok();
@@ -65,6 +79,16 @@ mod tests {
             resolve_base_dir(Some("rel"), Some("/home/user"), ".local/share"),
             expected
         );
+    }
+
+    #[test]
+    fn socket_requires_absolute_runtime_dir() {
+        assert_eq!(
+            socket_in("/run/user/1000"),
+            Some(PathBuf::from("/run/user/1000/clipboardx/daemon.sock"))
+        );
+        assert_eq!(socket_in(""), None);
+        assert_eq!(socket_in("relative"), None);
     }
 
     #[test]
