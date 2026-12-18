@@ -97,6 +97,8 @@ pub(crate) struct ClipboardEntry {
     pub copied_at: SystemTime,
     /// Set only for secrets: they live in memory until this moment and are never stored.
     pub expires_at: Option<SystemTime>,
+    /// Pinned entries are listed first and never evicted; secrets are never pinned.
+    pub pinned: bool,
 }
 
 impl ClipboardEntry {
@@ -106,6 +108,7 @@ impl ClipboardEntry {
             content,
             copied_at,
             expires_at: None,
+            pinned: false,
         }
     }
 
@@ -136,7 +139,8 @@ pub(crate) enum PushOutcome {
     TooLarge,
 }
 
-/// Bounded history ordered from newest (index 0) to oldest.
+/// History ordered from newest (index 0) to oldest. At most `capacity` unpinned
+/// entries are kept; pinned ones are kept on top of that.
 #[derive(Debug)]
 pub(crate) struct History {
     entries: VecDeque<ClipboardEntry>,
@@ -159,13 +163,20 @@ impl History {
         }
     }
 
-    /// Rebuilds a history from previously saved entries (newest first),
-    /// keeping only the first `capacity` of them.
+    /// Rebuilds a history from previously saved entries (newest first), keeping
+    /// every pinned entry and the first `capacity` unpinned ones.
     pub fn restore(newest_first: Vec<ClipboardEntry>, capacity: usize, limits: SizeLimits) -> Self {
         let mut history = Self::new(capacity, limits);
-        history
-            .entries
-            .extend(newest_first.into_iter().take(capacity));
+        let mut unpinned = 0;
+        for entry in newest_first {
+            if !entry.pinned {
+                if unpinned == capacity {
+                    continue;
+                }
+                unpinned += 1;
+            }
+            history.entries.push_back(entry);
+        }
         history
     }
 
@@ -208,12 +219,42 @@ impl History {
             return PushOutcome::MovedToFront;
         }
 
-        if self.entries.len() == self.capacity {
-            self.entries.pop_back();
-        }
         self.entries
             .push_front(ClipboardEntry::new(content, SystemTime::now()));
+        self.evict_beyond_capacity();
         PushOutcome::Added
+    }
+
+    /// Pins or unpins the entry holding `content`. Returns the new state, or `None`
+    /// when no such entry exists or it is a secret (secrets are never stored, so a
+    /// pin could not outlive them).
+    pub fn set_pinned(&mut self, content: &EntryContent, pinned: bool) -> Option<bool> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| !entry.is_secret() && entry.content.is_same_value(content))?;
+        entry.pinned = pinned;
+        Some(pinned)
+    }
+
+    /// Removes the oldest unpinned entries beyond `capacity` and returns them.
+    pub fn evict_beyond_capacity(&mut self) -> Vec<ClipboardEntry> {
+        let mut evicted = Vec::new();
+        while self.entries.iter().filter(|entry| !entry.pinned).count() > self.capacity {
+            let Some(oldest) = self.entries.iter().rposition(|entry| !entry.pinned) else {
+                break;
+            };
+            evicted.extend(self.entries.remove(oldest));
+        }
+        evicted
+    }
+
+    /// Entries in the order the pickers list them: pinned first, then the rest,
+    /// each newest first.
+    pub fn listed(&self) -> impl Iterator<Item = &ClipboardEntry> {
+        let pinned = self.entries.iter().filter(|entry| entry.pinned);
+        let unpinned = self.entries.iter().filter(|entry| !entry.pinned);
+        pinned.chain(unpinned)
     }
 
     /// Turns the newest entry into a secret that expires at `expires_at`, or extends it.
@@ -461,6 +502,108 @@ mod tests {
             .iter()
             .filter_map(|entry| entry.content.as_text())
             .collect()
+    }
+
+    fn pinned(content: &str) -> ClipboardEntry {
+        let mut entry = saved_entry(content);
+        entry.pinned = true;
+        entry
+    }
+
+    fn listed(history: &History) -> Vec<&str> {
+        history
+            .listed()
+            .filter_map(|entry| entry.content.as_text())
+            .collect()
+    }
+
+    #[test]
+    fn pinned_entries_are_not_evicted_and_do_not_count_toward_capacity() {
+        let mut history = History::new(2, limits(TEST_MAX_BYTES));
+        history.push("old".into());
+        assert_eq!(history.set_pinned(&"old".into(), true), Some(true));
+
+        history.push("a".into());
+        history.push("b".into());
+        history.push("c".into());
+
+        assert_eq!(contents(&history), ["c", "b", "old"]);
+    }
+
+    #[test]
+    fn pinned_entries_are_listed_first_newest_first() {
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
+        for text in ["p1", "x", "p2", "y"] {
+            history.push(text.into());
+        }
+        history.set_pinned(&"p1".into(), true);
+        history.set_pinned(&"p2".into(), true);
+
+        assert_eq!(listed(&history), ["p2", "p1", "y", "x"]);
+        assert_eq!(
+            contents(&history),
+            ["y", "p2", "x", "p1"],
+            "recency order is kept"
+        );
+    }
+
+    #[test]
+    fn copying_a_pinned_entry_again_keeps_it_pinned() {
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
+        history.push("keep".into());
+        history.set_pinned(&"keep".into(), true);
+        history.push("other".into());
+
+        assert_eq!(history.push("keep".into()), PushOutcome::MovedToFront);
+
+        assert!(history.newest().unwrap().pinned);
+    }
+
+    #[test]
+    fn unpinning_evicts_the_oldest_unpinned_entries_beyond_capacity() {
+        let mut history = History::new(2, limits(TEST_MAX_BYTES));
+        history.push("old".into());
+        history.set_pinned(&"old".into(), true);
+        history.push("a".into());
+        history.push("b".into());
+
+        assert_eq!(history.set_pinned(&"old".into(), false), Some(false));
+        let evicted = history.evict_beyond_capacity();
+
+        assert_eq!(
+            evicted
+                .iter()
+                .filter_map(|entry| entry.content.as_text())
+                .collect::<Vec<_>>(),
+            ["old"]
+        );
+        assert_eq!(contents(&history), ["b", "a"]);
+    }
+
+    #[test]
+    fn pinning_an_unknown_value_or_a_secret_changes_nothing() {
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
+        history.push("secret".into());
+        history.set_newest_expiry(SystemTime::now());
+
+        assert_eq!(history.set_pinned(&"missing".into(), true), None);
+        assert_eq!(history.set_pinned(&"secret".into(), true), None);
+        assert!(!history.newest().unwrap().pinned);
+    }
+
+    #[test]
+    fn restore_keeps_every_pinned_entry_and_capacity_unpinned_ones() {
+        let saved = vec![
+            saved_entry("n1"),
+            pinned("p1"),
+            saved_entry("n2"),
+            saved_entry("n3"),
+            pinned("p2"),
+        ];
+
+        let history = History::restore(saved, 2, limits(TEST_MAX_BYTES));
+
+        assert_eq!(contents(&history), ["n1", "p1", "n2", "p2"]);
     }
 
     #[test]

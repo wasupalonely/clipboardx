@@ -705,6 +705,7 @@ mod tests {
             content: secret.into(),
             copied_at,
             expires_at: Some(copied_at + std::time::Duration::from_secs(30)),
+            pinned: false,
         };
         crate::ipc::protocol::wire_entry(&history_entry, copied_at)
     }

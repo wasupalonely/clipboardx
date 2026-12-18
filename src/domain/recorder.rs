@@ -29,14 +29,18 @@ pub(crate) struct Trimmed {
 pub(crate) trait HistoryStore {
     type Error: std::error::Error;
 
-    /// Returns at most `limit` entries, newest first.
+    /// Returns every pinned entry and at most `limit` unpinned ones, newest first.
     fn load_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, Self::Error>;
 
     /// Inserts the entry, or marks an identical existing one as the most recent.
     fn save(&mut self, entry: &ClipboardEntry) -> Result<(), Self::Error>;
 
-    /// Deletes everything except the `max_entries` most recent entries.
+    /// Deletes every unpinned entry except the `max_entries` most recent unpinned ones.
     fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, Self::Error>;
+
+    /// Marks the entry with this content hash as pinned or not; a missing entry is
+    /// not an error.
+    fn set_pinned(&mut self, content_hash: &[u8; 32], pinned: bool) -> Result<(), Self::Error>;
 
     /// Deletes the entry with this content hash; a missing entry is not an error.
     fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), Self::Error>;
@@ -233,6 +237,31 @@ impl<S: HistoryStore, I: ImageFiles> Recorder<S, I> {
         Ok(outcome)
     }
 
+    /// Pins or unpins the entry holding `content`, in memory and in the store. Returns
+    /// the new state, or `None` when there is no such entry or it is a secret.
+    /// Unpinning can leave more unpinned entries than `capacity`; the oldest go.
+    pub fn set_pinned(
+        &mut self,
+        content: &EntryContent,
+        pinned: bool,
+    ) -> Result<Option<bool>, RecorderErrorOf<S, I>> {
+        let Some(state) = self.history.set_pinned(content, pinned) else {
+            return Ok(None);
+        };
+        self.store
+            .set_pinned(&content.hash(), pinned)
+            .map_err(RecorderError::Store)?;
+        if !pinned {
+            self.history.evict_beyond_capacity();
+            let trimmed = self
+                .store
+                .trim_to(self.history.capacity())
+                .map_err(RecorderError::Store)?;
+            self.delete_image_files(&trimmed.image_ids)?;
+        }
+        Ok(Some(state))
+    }
+
     /// Deletes image files that no history entry references (left by crashes or
     /// failed cleanups). Returns how many files were removed.
     pub fn remove_orphan_images(&self) -> Result<usize, I::Error> {
@@ -296,28 +325,72 @@ mod tests {
         fn contents(&self) -> Vec<String> {
             self.entries.iter().map(describe).collect()
         }
+
+        fn pinned_contents(&self) -> Vec<String> {
+            self.entries
+                .iter()
+                .filter(|stored| stored.pinned)
+                .map(describe)
+                .collect()
+        }
     }
 
     impl HistoryStore for FakeStore {
         type Error = io::Error;
 
         fn load_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, io::Error> {
-            Ok(self.entries.iter().take(limit).cloned().collect())
+            let mut unpinned = 0;
+            Ok(self
+                .entries
+                .iter()
+                .filter(|stored| {
+                    if stored.pinned {
+                        return true;
+                    }
+                    unpinned += 1;
+                    unpinned <= limit
+                })
+                .cloned()
+                .collect())
         }
 
         fn save(&mut self, saved: &ClipboardEntry) -> Result<(), io::Error> {
             if self.fail_saves {
                 return Err(io::Error::other("disk full"));
             }
+            // Like the real store, a re-copy keeps the stored pin.
+            let was_pinned = self
+                .entries
+                .iter()
+                .any(|existing| existing.content.hash() == saved.content.hash() && existing.pinned);
             self.entries
                 .retain(|existing| existing.content.hash() != saved.content.hash());
-            self.entries.insert(0, saved.clone());
+            let mut saved = saved.clone();
+            saved.pinned |= was_pinned;
+            self.entries.insert(0, saved);
+            Ok(())
+        }
+
+        fn set_pinned(&mut self, content_hash: &[u8; 32], pinned: bool) -> Result<(), io::Error> {
+            for stored in &mut self.entries {
+                if stored.content.hash() == *content_hash {
+                    stored.pinned = pinned;
+                }
+            }
             Ok(())
         }
 
         fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, io::Error> {
-            let kept = max_entries.min(self.entries.len());
-            let removed_entries = self.entries.split_off(kept);
+            let mut unpinned = 0;
+            let (kept, removed_entries): (Vec<_>, Vec<_>) =
+                self.entries.drain(..).partition(|stored| {
+                    if stored.pinned {
+                        return true;
+                    }
+                    unpinned += 1;
+                    unpinned <= max_entries
+                });
+            self.entries = kept;
             Ok(Trimmed {
                 removed: removed_entries.len(),
                 image_ids: removed_entries
@@ -394,6 +467,7 @@ mod tests {
             content: content.into(),
             copied_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            pinned: false,
         }
     }
 
@@ -427,6 +501,79 @@ mod tests {
 
     fn image_files_exist(recorder: &TestRecorder, image_id: &str) -> (bool, bool) {
         recorder.images().holds(image_id)
+    }
+
+    #[test]
+    fn pinning_is_saved_and_reported() {
+        let (mut recorder, _) = open(FakeStore::with_contents(&["a", "b"]), 10, LIMITS);
+
+        assert_eq!(recorder.set_pinned(&"b".into(), true).unwrap(), Some(true));
+        assert_eq!(recorder.store.pinned_contents(), ["b"]);
+        assert_eq!(
+            recorder.set_pinned(&"b".into(), false).unwrap(),
+            Some(false)
+        );
+        assert!(recorder.store.pinned_contents().is_empty());
+    }
+
+    #[test]
+    fn secrets_and_unknown_values_cannot_be_pinned() {
+        let mut recorder = secret_recorder(FakeStore::default());
+        recorder
+            .record_text("hunter2-not-really".into(), true, at_second(0))
+            .unwrap();
+
+        assert_eq!(
+            recorder
+                .set_pinned(&"hunter2-not-really".into(), true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(recorder.set_pinned(&"missing".into(), true).unwrap(), None);
+    }
+
+    #[test]
+    fn pinned_entries_survive_new_copies_in_memory_and_in_the_store() {
+        let (mut recorder, _) = open(FakeStore::default(), 2, LIMITS);
+        recorder.record("keep".into()).unwrap();
+        recorder.set_pinned(&"keep".into(), true).unwrap();
+
+        for text in ["a", "b", "c"] {
+            recorder.record(text.into()).unwrap();
+        }
+
+        assert_eq!(history_contents(&recorder), ["c", "b", "keep"]);
+        assert_eq!(recorder.store.contents(), ["c", "b", "keep"]);
+    }
+
+    #[test]
+    fn unpinning_trims_what_no_longer_fits_including_image_files() {
+        let (mut recorder, _) = open(FakeStore::default(), 1, LIMITS);
+        let image = test_image(4, 4, 7);
+        recorder.record_image(&image).unwrap();
+        recorder
+            .set_pinned(&EntryContent::Image(image.info.clone()), true)
+            .unwrap();
+        recorder.record("newer".into()).unwrap();
+
+        recorder
+            .set_pinned(&EntryContent::Image(image.info.clone()), false)
+            .unwrap();
+
+        assert_eq!(history_contents(&recorder), ["newer"]);
+        assert_eq!(recorder.store.contents(), ["newer"]);
+        assert_eq!(image_files_exist(&recorder, &image.info.id), (false, false));
+    }
+
+    #[test]
+    fn open_restores_pinned_entries_beyond_capacity() {
+        let mut store = FakeStore::with_contents(&["n1", "n2", "p"]);
+        store.entries[2].pinned = true;
+
+        let (recorder, removed) = open(store, 1, LIMITS);
+
+        assert_eq!(history_contents(&recorder), ["n1", "p"]);
+        assert_eq!(removed, 1);
     }
 
     #[test]
@@ -602,6 +749,7 @@ mod tests {
             content: EntryContent::Image(image.info.clone()),
             copied_at: SystemTime::UNIX_EPOCH,
             expires_at: None,
+            pinned: false,
         });
 
         let (recorder, removed) = Recorder::open(store, images, 1, LIMITS).unwrap();

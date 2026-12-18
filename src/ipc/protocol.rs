@@ -212,6 +212,7 @@ pub(crate) mod tests {
             content: content.into(),
             copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
             expires_at: None,
+            pinned: false,
         }
     }
 
@@ -228,6 +229,7 @@ pub(crate) mod tests {
             content: content.clone(),
             copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
             expires_at: None,
+            pinned: false,
         };
 
         let wired = wire_entry(&entry, SystemTime::UNIX_EPOCH);
@@ -374,6 +376,7 @@ pub(crate) mod tests {
             content: secret.into(),
             copied_at,
             expires_at: Some(copied_at + Duration::from_secs(30)),
+            pinned: false,
         };
 
         let wired = wire_entry(&entry, copied_at + Duration::from_millis(12_500));
@@ -399,6 +402,7 @@ pub(crate) mod tests {
             content: "hunter2".into(),
             copied_at: std::time::UNIX_EPOCH,
             expires_at: Some(std::time::UNIX_EPOCH + Duration::from_secs(1)),
+            pinned: false,
         };
 
         let wired = wire_entry(&entry, std::time::UNIX_EPOCH + Duration::from_secs(5));
