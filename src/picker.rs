@@ -14,7 +14,7 @@ use ratatui_image::picker::Picker;
 
 use self::render::{ThumbnailCache, render};
 use self::state::{PickerAction, PickerState};
-use crate::config::MAX_ENTRIES_RANGE;
+use crate::config::{self, MAX_ENTRIES_RANGE};
 use crate::ipc::client;
 use crate::paths;
 
@@ -37,7 +37,11 @@ pub fn run() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let mut state = PickerState::new(entries);
+    let (config, config_error) = config::load_for_picker();
+    if let Some(config_error) = config_error {
+        eprintln!("{config_error}");
+    }
+    let mut state = PickerState::with_keys(entries, config.picker_keys);
     let chosen = match ratatui::run(|terminal| {
         let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
         event_loop(terminal, &mut state, &mut thumbnails)

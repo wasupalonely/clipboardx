@@ -36,6 +36,7 @@ makes it case-sensitive. Search looks at the first 1 KB of each entry.
 
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
 entry and paste it, `Alt+Enter` to only copy it, `Ctrl+U` to clear the search, `Esc` to quit.
+All of these keys can be changed (see [Keys](#keys)).
 
 ### How `Enter` pastes
 
@@ -87,19 +88,25 @@ WantedBy=graphical-session.target
 Then run `systemctl --user enable --now clipboardx`. Its log is in
 `journalctl --user -u clipboardx`; after rebuilding, run `systemctl --user restart clipboardx`.
 
-### Open the picker with a keyboard shortcut (GNOME)
+### Open the picker with a keyboard shortcut
 
-Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts → add one with the command:
+While the daemon runs, `Super+Shift+V` opens the picker window from any program. The
+daemon registers the key itself, so it works on any X11 desktop without setting it up
+there. Change it or turn it off with `keys.open_picker` (see [Keys](#keys)); if another
+program already uses the key, the daemon log says so and everything else keeps working.
+
+To use your desktop's own shortcuts instead (for example to open the terminal picker),
+set `open_picker = ""` and add a custom shortcut there with one of these commands. On
+GNOME: Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts.
 
 ```sh
 /path/to/clipboardx gui
-# or, to use the terminal picker:
 gnome-terminal --title=clipboardx -- /path/to/clipboardx pick
 kitty --class clipboardx --title clipboardx /path/to/clipboardx pick
 ```
 
 Use absolute paths: shortcuts do not always see the `PATH` of your shell. `Super+V` is
-already taken by GNOME's notification list; `Super+Shift+V` is usually free.
+already taken by GNOME's notification list.
 
 ## Configuration
 
@@ -115,6 +122,81 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 
 Values outside the allowed range are adjusted to the nearest limit with a warning.
 A misspelled setting stops the daemon with an error pointing at the line.
+
+### Privacy
+
+Three `[history]` settings keep things out of the history:
+
+```toml
+[history]
+ignore_apps = ["keepassxc"]         # WM_CLASS of the focused window when copying
+ignore_patterns = ['^\d{16}$']      # regular expressions; matching texts are skipped
+store_images = false                # do not store copied images (default true)
+```
+
+`ignore_apps` compares either WM_CLASS name of the window that has the focus when the
+copy happens, in any case; `xprop WM_CLASS` and a click on a window shows them. It
+applies to every copy made there, also an entry picked from the history while that app
+has the focus, which then stays where it was in the list. `ignore_patterns` match
+anywhere in the text (use `^` and `$` for the whole text); an invalid pattern stops the
+daemon with an error naming it. Skipped copies are logged without their text.
+
+### Appearance
+
+The `[appearance]` section sets the look of the picker window; nothing is read from
+any terminal's configuration:
+
+```toml
+[appearance]
+theme = "terminal"        # dark (default), light or terminal
+font = "JetBrains Mono"   # an installed family, or a file such as "~/fonts/Iosevka.ttf"
+font_size = 15            # 8 to 40
+monospace = true          # optional; the terminal theme already is
+width = 720               # pixels, 320 to 3000
+height = 460              # pixels, 200 to 2000
+
+[appearance.colors]       # each optional, #rrggbb or #rgb
+background = "#0c0c0c"
+text = "#d0d0d0"
+muted = "#808080"         # ages, counts and the help line
+accent = "#ffaf00"        # the search text
+selection = "#1f3a1f"     # the highlighted row
+border = "#303030"
+```
+
+Font families are looked up with fontconfig (`fc-match`). A font that is not installed
+or cannot be read is reported in the window, which then uses the built-in font. An
+unknown theme or a malformed color stops the daemon with an error naming the setting;
+the pickers still open with the default look and say why.
+
+### Keys
+
+`open_picker` is the global hotkey that opens the picker window (default
+`Super+Shift+V`; `""` turns it off). It needs `Ctrl`, `Alt` or `Super`, except `F1`–`F12`,
+so it never takes plain typing away from other programs.
+
+The rest of the `[keys]` section sets what each key does in the picker, in the window and in the
+terminal alike. Each setting takes one key or a list, and an empty list `[]` leaves a
+command without a key:
+
+```toml
+[keys]
+open_picker = "Super+Shift+V"
+paste = "Enter"
+copy_only = "Alt+Enter"
+up = ["Up", "Ctrl+P"]
+down = ["Down", "Ctrl+N"]
+clear_search = "Ctrl+U"
+close = ["Esc", "Ctrl+C"]
+```
+
+Write keys as `Modifier+...+Key`, with the modifiers `Ctrl`, `Alt` and `Shift` and the
+keys `a`–`z`, `0`–`9`, `Enter`, `Esc`, `Tab`, `Space`, `Backspace`, `Delete`, `Insert`,
+`Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right` and `F1`–`F12`.
+Letters, digits and `Space` need `Ctrl`, because without it they type into the search.
+The same key cannot do two things. Most terminals cannot tell `Shift+Enter` from `Enter`;
+the window can. An invalid key stops the daemon with an error naming the setting; the
+pickers still open, with the default keys, and say why.
 
 ## Secrets
 

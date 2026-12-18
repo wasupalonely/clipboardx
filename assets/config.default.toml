@@ -17,6 +17,20 @@ max_entry_size_kb = 1024
 # Allowed: 1 to 51200 (50 MB). Default: 5120 (5 MB).
 max_image_size_kb = 5120
 
+# Apps whose copies are never stored, by the WM_CLASS of the window that has the
+# focus when the copy happens (find it with `xprop WM_CLASS` and a click on the
+# window). Either of its two names works, in any case. Default: none.
+# ignore_apps = ["keepassxc", "1password"]
+ignore_apps = []
+
+# Texts matching any of these regular expressions are never stored. A pattern matches
+# anywhere in the text; use ^ and $ to match the whole of it. Default: none.
+# ignore_patterns = ['^\d{16}$', 'internal\.example\.com']
+ignore_patterns = []
+
+# Whether copied images are stored. Default: true.
+store_images = true
+
 [daemon]
 # How often the clipboard watcher checks for changes, in milliseconds.
 # Lower is more responsive; higher uses slightly less CPU.
@@ -31,3 +45,51 @@ watch_interval_ms = 100
 # still holds them. Copying one again restarts its time.
 # Allowed: 5 to 600. Default: 30.
 ttl_seconds = 30
+
+[keys]
+# Global hotkey that opens the picker window from any program. The daemon registers
+# it, so it works on any X11 desktop without setting it up there. It needs Ctrl, Alt
+# or Super (F1 to F12 may go alone). If another program already uses it, the daemon
+# says so and keeps running. An empty value, open_picker = "", turns it off.
+open_picker = "Super+Shift+V"
+
+# Keys inside the picker, the same in the window and in the terminal.
+# Each setting takes one key or a list: paste = "Enter", up = ["Up", "Ctrl+P"].
+# An empty list, such as copy_only = [], leaves that command without a key.
+#
+# Write a key as Modifier+...+Key. Modifiers: Ctrl, Alt, Shift (and Super for open_picker).
+# Keys: a-z, 0-9, Enter, Esc, Tab, Space, Backspace, Delete, Insert, Home, End,
+# PageUp, PageDown, Up, Down, Left, Right, F1 to F12.
+# Letters, digits and Space need Ctrl: without it they type into the search.
+# Most terminals cannot tell Shift+Enter from Enter; the window can.
+paste = "Enter"
+copy_only = "Alt+Enter"
+up = ["Up", "Ctrl+P"]
+down = ["Down", "Ctrl+N"]
+clear_search = "Ctrl+U"
+close = ["Esc", "Ctrl+C"]
+
+[appearance]
+# The look of the picker window (the terminal picker uses your terminal's colors).
+# Theme: dark, light or terminal (dark, high contrast, monospaced).
+theme = "dark"
+# A font family installed on the system ("JetBrains Mono") or a font file
+# ("~/fonts/Iosevka.ttf"). Empty uses the built-in font. A font that cannot be found
+# is reported in the window, which then uses the built-in font.
+font = ""
+# Allowed: 8 to 40. Default: 14.
+font_size = 14
+# Monospaced text everywhere. Leave it out to follow the theme.
+# monospace = true
+# Window size in pixels. Width 320 to 3000, height 200 to 2000. Default: 640 x 420.
+width = 640
+height = 420
+
+[appearance.colors]
+# Each color replaces the theme's own, as #rrggbb or #rgb. Leave one out to keep it.
+# background = "#1e1f22"
+# text = "#dcdcdc"
+# muted = "#8c8c8c"      # ages, counts and the help line
+# accent = "#7aa2f7"     # the search text
+# selection = "#2f3b54"  # the highlighted row
+# border = "#3a3c42"

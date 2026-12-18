@@ -12,15 +12,13 @@ use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 
-use super::format::{format_age, preview_title};
+use super::format::{format_age, help_line, preview_title};
 use super::state::PickerState;
 use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
 use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
 use crate::storage::image_store::decode_thumbnail;
-
-const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter paste · Alt+Enter copy only · Ctrl+U clear · Esc quit ";
 
 /// Gets the thumbnail PNG of an image entry, by its wire id.
 pub(crate) type ThumbnailFetcher = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
@@ -111,7 +109,8 @@ pub(crate) fn render(frame: &mut Frame, state: &PickerState, thumbnails: &mut Th
     render_search(frame, state, search_area);
     render_list(frame, state, list_area);
     render_preview(frame, state, thumbnails, preview_area);
-    frame.render_widget(Line::from(HELP).dim(), help_area);
+    let help = format!(" type to search · {} ", help_line(state.keys()));
+    frame.render_widget(Line::from(help).dim(), help_area);
 }
 
 fn render_search(frame: &mut Frame, state: &PickerState, area: Rect) {

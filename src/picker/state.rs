@@ -9,10 +9,52 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::domain::content_kind::ContentKind;
 use crate::ipc::protocol::WireEntry;
+use crate::keys::{Key, KeyBinding, Modifiers, PickerCommand, PickerKeys};
 
 /// Longer queries add nothing to a fuzzy search, and each keystroke re-scores every
 /// entry, so a huge accidental paste would otherwise freeze the picker.
 pub(crate) const MAX_QUERY_CHARS: usize = 256;
+
+/// The binding a terminal key press stands for, in the form `config.toml` uses;
+/// `None` for keys no binding can name.
+fn binding_of(key: KeyEvent) -> Option<KeyBinding> {
+    let mut modifiers = Modifiers {
+        ctrl: key.modifiers.contains(KeyModifiers::CONTROL),
+        alt: key.modifiers.contains(KeyModifiers::ALT),
+        shift: key.modifiers.contains(KeyModifiers::SHIFT),
+        super_key: key.modifiers.contains(KeyModifiers::SUPER),
+    };
+    let named = match key.code {
+        KeyCode::Char(' ') => Key::Space,
+        KeyCode::Char(character) if character.is_ascii_alphanumeric() => {
+            // Some terminals report Ctrl+Shift+K as an uppercase K without Shift.
+            modifiers.shift |= character.is_ascii_uppercase();
+            Key::Char(character.to_ascii_lowercase())
+        }
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Escape,
+        KeyCode::Tab => Key::Tab,
+        // Terminals send Shift+Tab as its own key.
+        KeyCode::BackTab => {
+            modifiers.shift = true;
+            Key::Tab
+        }
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Delete => Key::Delete,
+        KeyCode::Insert => Key::Insert,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::F(number) if (1..=12).contains(&number) => Key::Function(number),
+        _ => return None,
+    };
+    Some(KeyBinding::new(modifiers, named))
+}
 
 /// What the picker should do after a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,11 +78,18 @@ pub(crate) struct PickerState {
     matcher: Matcher,
     /// When the entries arrived; secrets' time left is counted from here.
     listed_at: Instant,
+    keys: PickerKeys,
 }
 
 impl PickerState {
     /// `entries` must be newest first; with an empty query that order is kept.
+    #[cfg(test)]
     pub fn new(entries: Vec<WireEntry>) -> Self {
+        Self::with_keys(entries, PickerKeys::default())
+    }
+
+    /// Builds the picker over `entries` (newest first) with the user's key bindings.
+    pub fn with_keys(entries: Vec<WireEntry>, keys: PickerKeys) -> Self {
         let mut state = Self {
             entries,
             query: String::new(),
@@ -48,6 +97,7 @@ impl PickerState {
             selected: 0,
             matcher: Matcher::new(Config::DEFAULT),
             listed_at: Instant::now(),
+            keys,
         };
         state.refilter();
         state
@@ -103,29 +153,20 @@ impl PickerState {
         u64::try_from(self.listed_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        // Alt+Enter rather than Shift+Enter: most terminals send the same byte for
-        // Enter and Shift+Enter, while Alt+Enter arrives as ESC + Enter everywhere.
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
+    pub fn keys(&self) -> &PickerKeys {
+        &self.keys
+    }
 
+    /// Configured bindings come first (see `PickerKeys::command_for_pressed`); any other
+    /// printable character (without Ctrl) types into the search, and Backspace deletes
+    /// from it.
+    pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
+        let command = binding_of(key).and_then(|binding| self.keys.command_for_pressed(&binding));
+        if let Some(command) = command {
+            return self.run(command);
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Esc => return PickerAction::Quit,
-            KeyCode::Char('c') if ctrl => return PickerAction::Quit,
-            KeyCode::Enter => {
-                return match self.selected_entry() {
-                    Some(entry) => PickerAction::Choose {
-                        id: entry.id.clone(),
-                        paste: !alt,
-                    },
-                    None => PickerAction::Continue,
-                };
-            }
-            KeyCode::Up => self.move_selection_up(),
-            KeyCode::Char('p') if ctrl => self.move_selection_up(),
-            KeyCode::Down => self.move_selection_down(),
-            KeyCode::Char('n') if ctrl => self.move_selection_down(),
-            KeyCode::Char('u') if ctrl => self.set_query(String::new()),
             KeyCode::Backspace => {
                 let mut shorter = self.query.clone();
                 shorter.pop();
@@ -138,6 +179,38 @@ impl PickerState {
             _ => {}
         }
         PickerAction::Continue
+    }
+
+    fn run(&mut self, command: PickerCommand) -> PickerAction {
+        match command {
+            PickerCommand::Paste => self.choose_selected(true),
+            PickerCommand::CopyOnly => self.choose_selected(false),
+            PickerCommand::Close => PickerAction::Quit,
+            PickerCommand::Up => {
+                self.move_selection_up();
+                PickerAction::Continue
+            }
+            PickerCommand::Down => {
+                self.move_selection_down();
+                PickerAction::Continue
+            }
+            PickerCommand::ClearSearch => {
+                self.set_query(String::new());
+                PickerAction::Continue
+            }
+        }
+    }
+
+    /// Chooses the highlighted entry, as the paste or copy-only key would; also for
+    /// a double click, which must not depend on how those keys are bound.
+    pub fn choose_selected(&self, paste: bool) -> PickerAction {
+        match self.selected_entry() {
+            Some(entry) => PickerAction::Choose {
+                id: entry.id.clone(),
+                paste,
+            },
+            None => PickerAction::Continue,
+        }
     }
 
     /// Highlights the row at `index` within `visible()`, as a mouse click does.
@@ -200,6 +273,7 @@ impl PickerState {
 mod tests {
     use super::*;
     use crate::ipc::protocol::entry_id;
+    use crate::keys::{PickerCommand, PickerKeys};
 
     fn entry(content: &str) -> WireEntry {
         WireEntry {
@@ -375,6 +449,143 @@ mod tests {
 
         state.select(7);
         assert_eq!(state.selected_entry().unwrap().preview, "third");
+    }
+
+    #[test]
+    fn default_keys_still_work_with_extra_modifiers_held() {
+        // Before keys were configurable, modifiers other than Alt on Enter (and any on
+        // the arrows and Esc) were ignored: Shift is often still held after typing.
+        let mut state = picker(&["first", "second"]);
+        let with = |code, modifiers| KeyEvent::new(code, modifiers);
+
+        assert_eq!(
+            state.handle_key(with(KeyCode::Down, KeyModifiers::SHIFT)),
+            PickerAction::Continue
+        );
+        assert_eq!(state.selected_entry().unwrap().preview, "second");
+        state.handle_key(with(KeyCode::Up, KeyModifiers::CONTROL));
+        assert_eq!(state.selected_entry().unwrap().preview, "first");
+        state.handle_key(with(
+            KeyCode::Char('n'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(state.selected_entry().unwrap().preview, "second");
+
+        assert_eq!(
+            state.handle_key(with(KeyCode::Enter, KeyModifiers::SHIFT)),
+            pasted(entry_id("second"))
+        );
+        assert_eq!(
+            state.handle_key(with(KeyCode::Enter, KeyModifiers::CONTROL)),
+            pasted(entry_id("second"))
+        );
+        assert_eq!(
+            state.handle_key(with(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            PickerAction::Choose {
+                id: entry_id("second"),
+                paste: false
+            }
+        );
+        assert_eq!(
+            state.handle_key(with(KeyCode::Esc, KeyModifiers::SHIFT)),
+            PickerAction::Quit
+        );
+    }
+
+    #[test]
+    fn an_exact_binding_beats_the_one_without_extra_modifiers() {
+        let keys = custom_keys(&[(PickerCommand::CopyOnly, &["Ctrl+Enter"])]);
+        let mut state = PickerState::with_keys(["first"].map(entry).to_vec(), keys);
+
+        assert_eq!(
+            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            PickerAction::Choose {
+                id: entry_id("first"),
+                paste: false
+            }
+        );
+    }
+
+    #[test]
+    fn uppercase_letters_still_type_with_shift_held() {
+        let mut state = picker(&["Abc"]);
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+
+        assert_eq!(state.query(), "A");
+    }
+
+    #[test]
+    fn choosing_the_selection_directly_ignores_the_key_map() {
+        // A double click chooses whatever keys.paste is bound to.
+        let keys = custom_keys(&[(PickerCommand::Paste, &["Tab"])]);
+        let mut state = PickerState::with_keys(["first", "second"].map(entry).to_vec(), keys);
+        state.select(1);
+
+        assert_eq!(state.choose_selected(true), pasted(entry_id("second")));
+        assert_eq!(
+            state.choose_selected(false),
+            PickerAction::Choose {
+                id: entry_id("second"),
+                paste: false
+            }
+        );
+    }
+
+    fn custom_keys(settings: &[(PickerCommand, &[&str])]) -> PickerKeys {
+        let texts: Vec<(PickerCommand, Vec<String>)> = settings
+            .iter()
+            .map(|(command, bindings)| {
+                (
+                    *command,
+                    bindings.iter().map(|text| (*text).to_owned()).collect(),
+                )
+            })
+            .collect();
+        PickerKeys::from_texts(&texts).unwrap()
+    }
+
+    #[test]
+    fn configured_keys_replace_the_defaults() {
+        let entries = ["first", "second"].map(entry).to_vec();
+        let keys = custom_keys(&[
+            (PickerCommand::Paste, &["Tab"]),
+            (PickerCommand::Down, &["Ctrl+J"]),
+            (PickerCommand::Close, &["Ctrl+Q"]),
+        ]);
+        let mut state = PickerState::with_keys(entries, keys);
+
+        state.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(press(&mut state, KeyCode::Enter), PickerAction::Continue);
+        assert_eq!(press(&mut state, KeyCode::Esc), PickerAction::Continue);
+        assert_eq!(press(&mut state, KeyCode::Tab), pasted(entry_id("second")));
+        assert_eq!(press_ctrl(&mut state, 'q'), PickerAction::Quit);
+    }
+
+    #[test]
+    fn shift_tab_from_a_terminal_matches_a_shift_tab_binding() {
+        let keys = custom_keys(&[(PickerCommand::Up, &["Shift+Tab"])]);
+        let mut state = PickerState::with_keys(["first", "second"].map(entry).to_vec(), keys);
+        press(&mut state, KeyCode::Down);
+
+        // Terminals report Shift+Tab as BackTab.
+        state.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+
+        assert_eq!(state.selected_entry().unwrap().preview, "first");
+    }
+
+    #[test]
+    fn letters_still_type_into_the_search_when_keys_are_customized() {
+        let keys = custom_keys(&[(PickerCommand::Paste, &["Ctrl+Enter"])]);
+        let mut state = PickerState::with_keys(["abc", "xyz"].map(entry).to_vec(), keys);
+
+        type_text(&mut state, "xy");
+
+        assert_eq!(state.query(), "xy");
+        assert_eq!(state.match_count(), 1);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use arboard::Clipboard;
 use clipboard_master::{CallbackResult, ClipboardHandler};
 
+use super::focus::FocusProbe;
 use super::password_hint::PasswordHintProbe;
 use super::{SharedRecorder, lock_recorder};
 use crate::config::Config;
@@ -26,6 +27,9 @@ pub(crate) struct ClipboardWatcher {
     /// The hint query can fail on every copy (an owner that never answers); one
     /// warning is enough.
     pub(crate) hint_failure_reported: bool,
+    /// Only connected when `history.ignore_apps` names an app.
+    pub(crate) focus_probe: Option<FocusProbe>,
+    pub(crate) focus_failure_reported: bool,
 }
 
 /// The log line for a recorded value, or `None` when nothing should be printed.
@@ -89,6 +93,25 @@ impl ClipboardWatcher {
         }
     }
 
+    /// Why the copy just made must be ignored because of the app that has the focus.
+    /// A focus lookup that fails lets the copy through, with one warning.
+    fn app_skip_reason(&mut self) -> Option<String> {
+        let probe = self.focus_probe.as_ref()?;
+        match probe.focused_wm_class() {
+            Ok(wm_class) => self.config.privacy.app_skip_reason(&wm_class),
+            Err(focus_error) => {
+                if !self.focus_failure_reported {
+                    self.focus_failure_reported = true;
+                    eprintln!(
+                        "[ warn ] cannot see the focused window ({focus_error}); \
+                         history.ignore_apps does not apply"
+                    );
+                }
+                None
+            }
+        }
+    }
+
     fn report_too_large(&self, content: &EntryContent) {
         match content {
             EntryContent::Text(text) => eprintln!(
@@ -106,6 +129,10 @@ impl ClipboardWatcher {
     }
 
     fn capture_text(&self, text: String, hinted_secret: bool) {
+        if let Some(reason) = self.config.privacy.text_skip_reason(&text) {
+            eprintln!("[ skip ] {reason}");
+            return;
+        }
         let content = EntryContent::Text(text.clone());
         let now = SystemTime::now();
         let mut recorder = lock_recorder(&self.recorder);
@@ -140,6 +167,11 @@ impl ClipboardWatcher {
                 return;
             }
         };
+
+        if let Some(reason) = self.config.privacy.image_skip_reason() {
+            eprintln!("[ skip ] {reason}");
+            return;
+        }
 
         // Encoding is the slow part, so it runs before taking the shared lock.
         let encoded = match encode_image(
@@ -178,6 +210,11 @@ impl ClipboardWatcher {
 
 impl ClipboardHandler for ClipboardWatcher {
     fn on_clipboard_change(&mut self) -> CallbackResult {
+        // Checked first: nothing copied in an ignored app is read at all.
+        if let Some(reason) = self.app_skip_reason() {
+            eprintln!("[ skip ] {reason}");
+            return CallbackResult::Next;
+        }
         // Asked before reading the text, while the same owner most likely still holds it.
         let hinted_secret = self.clipboard_is_marked_secret();
         match self.clipboard.get_text() {

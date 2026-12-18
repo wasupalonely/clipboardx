@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{
-    self, Color32, ColorImage, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke,
-    TextureHandle, TextureOptions, Ui, Vec2, ViewportCommand,
+    self, Color32, ColorImage, CornerRadius, Margin, RichText, ScrollArea, Sense, TextureHandle,
+    TextureOptions, Ui, Vec2, ViewportCommand,
 };
 
 use super::logic::{FocusTracker, scroll_to_show_row, to_picker_keys};
@@ -17,19 +17,15 @@ use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
 use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
-use crate::picker::format::{format_age, preview_title};
+use crate::picker::format::{format_age, help_line, preview_title};
 use crate::picker::state::{PickerAction, PickerState};
 use crate::storage::image_store::decode_thumbnail;
 
-const ROW_HEIGHT: f32 = 26.0;
 const LIST_WIDTH_SHARE: f32 = 0.55;
 /// Characters of a row's text before egui truncates it to the column width anyway.
 const ROW_PREVIEW_CHARS: usize = 200;
 /// Secrets show seconds left, so the window repaints at least this often.
 const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
-/// Plain ASCII on purpose: egui's bundled fonts have no arrows or emoji.
-const HELP: &str = "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close";
-const KIND_CHIP_WIDTH: f32 = 46.0;
 
 /// What the window shows: the history, or why it cannot show it.
 pub(crate) enum Content {
@@ -54,13 +50,15 @@ pub(crate) struct PickerWindow {
 }
 
 impl PickerWindow {
-    pub fn new(socket: PathBuf, content: Content) -> Self {
+    /// `notice` is shown in place of the help line until a choice fails, such as a
+    /// config file that could not be used.
+    pub fn new(socket: PathBuf, content: Content, notice: Option<String>) -> Self {
         Self {
             socket,
             content,
             thumbnails: HashMap::new(),
             focus: FocusTracker::default(),
-            error: None,
+            error: notice,
             list_offset: 0.0,
             list_view_height: 0.0,
             drawn_selection: None,
@@ -123,10 +121,7 @@ impl eframe::App for PickerWindow {
 
         egui::Frame::new()
             .fill(ctx.global_style().visuals.panel_fill)
-            .stroke(Stroke::new(
-                1.0,
-                ctx.global_style().visuals.weak_text_color(),
-            ))
+            .stroke(ctx.global_style().visuals.window_stroke)
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
@@ -147,9 +142,11 @@ impl PickerWindow {
             return;
         };
         draw_search_line(ui, state);
+        // Built now: the list below needs `self` mutably.
+        let help = help_line(state.keys());
         ui.separator();
 
-        let body_height = ui.available_height() - 2.0 * ROW_HEIGHT;
+        let body_height = ui.available_height() - 2.0 * row_height(ui);
         let list_width = ui.available_width() * LIST_WIDTH_SHARE;
         ui.horizontal_top(|ui| {
             ui.set_height(body_height);
@@ -166,7 +163,8 @@ impl PickerWindow {
         ui.separator();
         match &self.error {
             Some(error) => ui.colored_label(ui.visuals().error_fg_color, error),
-            None => ui.weak(HELP),
+            // Key names are plain ASCII: egui's bundled fonts have no arrows or emoji.
+            None => ui.weak(help),
         };
     }
 
@@ -180,7 +178,7 @@ impl PickerWindow {
             .auto_shrink([false, false]);
         if let Some(row) = selected.filter(|_| selected != self.drawn_selection) {
             // `show_rows` puts item spacing between rows, so that is the real row stride.
-            let row_stride = ROW_HEIGHT + ui.spacing().item_spacing.y;
+            let row_stride = row_height(ui) + ui.spacing().item_spacing.y;
             let offset =
                 scroll_to_show_row(row, row_stride, self.list_offset, self.list_view_height);
             scroll = scroll.vertical_scroll_offset(offset);
@@ -190,7 +188,7 @@ impl PickerWindow {
         let now_ms = to_unix_millis(SystemTime::now());
         let entries: Vec<WireEntry> = state.visible().cloned().collect();
         let mut clicked = None;
-        let output = scroll.show_rows(ui, ROW_HEIGHT, entries.len(), |ui, rows| {
+        let output = scroll.show_rows(ui, row_height(ui), entries.len(), |ui, rows| {
             for row in rows {
                 let response = draw_row(ui, &entries[row], selected == Some(row), now_ms);
                 if response.double_clicked() {
@@ -207,10 +205,7 @@ impl PickerWindow {
             state.select(row);
             if choose {
                 let ctx = ui.ctx().clone();
-                let action = state.handle_key(ratatui::crossterm::event::KeyEvent::new(
-                    ratatui::crossterm::event::KeyCode::Enter,
-                    ratatui::crossterm::event::KeyModifiers::NONE,
-                ));
+                let action = state.choose_selected(true);
                 self.act(&ctx, action);
             }
         }
@@ -266,7 +261,10 @@ fn draw_search_line(ui: &mut Ui, state: &PickerState) {
             ui.weak("type to search");
         } else {
             // A thin bar after the text stands in for a cursor: typing always appends.
-            ui.label(RichText::new(format!("{}▏", state.query())).size(16.0));
+            let query = RichText::new(format!("{}▏", state.query()))
+                .size(body_size(ui) * 1.15)
+                .color(ui.visuals().hyperlink_color);
+            ui.label(query);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.weak(format!("{}/{}", state.match_count(), state.total_count()));
@@ -276,8 +274,10 @@ fn draw_search_line(ui: &mut Ui, state: &PickerState) {
 
 /// One history row: age, kind icon, color swatch and the first line of text.
 fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_height(ui)),
+        Sense::click(),
+    );
     if selected {
         ui.painter()
             .rect_filled(rect, CornerRadius::same(4), ui.visuals().selection.bg_fill);
@@ -291,7 +291,7 @@ fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     row_ui.add_sized(
-        Vec2::new(34.0, ROW_HEIGHT),
+        Vec2::new(body_size(ui) * 2.4, row_height(ui)),
         egui::Label::new(
             RichText::new(format_age(now_ms, entry.copied_at_ms))
                 .weak()
@@ -311,7 +311,8 @@ fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui
 
 /// A small colored tag with the entry's kind, in place of the terminal picker's emoji.
 fn draw_kind_chip(ui: &mut Ui, kind: ContentKind) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(KIND_CHIP_WIDTH, 16.0), Sense::hover());
+    let size = body_size(ui);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size * 3.3, size + 2.0), Sense::hover());
     let color = kind_color(kind);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.25));
@@ -319,9 +320,22 @@ fn draw_kind_chip(ui: &mut Ui, kind: ContentKind) {
         rect.center(),
         egui::Align2::CENTER_CENTER,
         kind.label(),
-        egui::FontId::proportional(10.5),
+        egui::FontId::proportional(size * 0.75),
         color,
     );
+}
+
+/// The size of body text, which `appearance.font_size` sets.
+fn body_size(ui: &Ui) -> f32 {
+    ui.style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(14.0, |font| font.size)
+}
+
+/// Rows leave room around the text: 26 px with the default 14 px font.
+fn row_height(ui: &Ui) -> f32 {
+    body_size(ui) + 12.0
 }
 
 fn kind_color(kind: ContentKind) -> Color32 {

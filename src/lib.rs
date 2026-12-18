@@ -1,8 +1,11 @@
+pub(crate) mod appearance;
 pub(crate) mod config;
 pub mod daemon;
 pub(crate) mod domain;
 pub mod gui;
 pub(crate) mod ipc;
+pub(crate) mod keys;
 pub(crate) mod paths;
 pub mod picker;
+pub(crate) mod privacy;
 pub(crate) mod storage;

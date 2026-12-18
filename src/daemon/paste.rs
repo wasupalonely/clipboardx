@@ -10,21 +10,21 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use x11rb::CURRENT_TIME;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, Keycode, Keysym, Window,
+    ConnectionExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, Keycode, Keysym, Window,
 };
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
-use x11rb::{CURRENT_TIME, NONE};
+
+use super::focus::FocusProbe;
 
 /// Long enough for a window manager to close the picker's window and refocus.
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(1_500);
 const FOCUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Some applications ignore keys that arrive right as they regain the focus.
 const SETTLE_DELAY: Duration = Duration::from_millis(60);
-/// WM_CLASS holds two short names; anything longer is not worth reading.
-const MAX_WM_CLASS_LENGTH: u32 = 256;
 
 const XK_CONTROL_L: Keysym = 0xffe3;
 const XK_SHIFT_L: Keysym = 0xffe1;
@@ -148,34 +148,25 @@ pub(crate) fn schedule_paste() -> Result<(), String> {
 
 /// A private X11 connection used only to watch the focus and type the paste shortcut.
 struct X11Session {
-    connection: RustConnection,
-    root: Window,
-    net_active_window: Atom,
+    focus: FocusProbe,
 }
 
 impl X11Session {
     fn connect() -> Result<Self, String> {
-        let (connection, screen_index) =
-            x11rb::connect(None).map_err(|connect_error| connect_error.to_string())?;
-        let has_xtest = connection
+        let focus = FocusProbe::connect()?;
+        let has_xtest = focus
+            .connection()
             .extension_information(xtest::X11_EXTENSION_NAME)
             .map_err(|query_error| query_error.to_string())?
             .is_some();
         if !has_xtest {
             return Err("the X server has no XTEST extension".into());
         }
-        let root = connection.setup().roots[screen_index].root;
-        let net_active_window = connection
-            .intern_atom(false, b"_NET_ACTIVE_WINDOW")
-            .map_err(|intern_error| intern_error.to_string())?
-            .reply()
-            .map_err(|intern_error| intern_error.to_string())?
-            .atom;
-        Ok(Self {
-            connection,
-            root,
-            net_active_window,
-        })
+        Ok(Self { focus })
+    }
+
+    fn active_window(&self) -> Result<Option<Window>, String> {
+        self.focus.active_window()
     }
 
     fn paste_once_focus_leaves(&self, picker_window: Window) -> Result<(), String> {
@@ -190,47 +181,8 @@ impl X11Session {
             return Ok(());
         };
         thread::sleep(SETTLE_DELAY);
-        let shortcut = shortcut_for_class(&self.wm_class(target)?);
+        let shortcut = shortcut_for_class(&self.focus.wm_class(target)?);
         self.type_keys(shortcut.keysyms())
-    }
-
-    /// The window the window manager reports as focused, via `_NET_ACTIVE_WINDOW`.
-    fn active_window(&self) -> Result<Option<Window>, String> {
-        let reply = self
-            .connection
-            .get_property(
-                false,
-                self.root,
-                self.net_active_window,
-                AtomEnum::WINDOW,
-                0,
-                1,
-            )
-            .map_err(|request_error| request_error.to_string())?
-            .reply()
-            .map_err(|reply_error| reply_error.to_string())?;
-        Ok(reply
-            .value32()
-            .and_then(|mut windows| windows.next())
-            .filter(|window| *window != NONE))
-    }
-
-    /// Raw WM_CLASS of `window`; empty if the window does not set it.
-    fn wm_class(&self, window: Window) -> Result<Vec<u8>, String> {
-        let reply = self
-            .connection
-            .get_property(
-                false,
-                window,
-                AtomEnum::WM_CLASS,
-                AtomEnum::STRING,
-                0,
-                MAX_WM_CLASS_LENGTH,
-            )
-            .map_err(|request_error| request_error.to_string())?
-            .reply()
-            .map_err(|reply_error| reply_error.to_string())?;
-        Ok(reply.value)
     }
 
     /// Presses `keysyms` in order and releases them in reverse, like a person would.
@@ -242,8 +194,17 @@ impl X11Session {
             .rev()
             .map(|keycode| (KEY_RELEASE_EVENT, *keycode));
         for (event_type, keycode) in presses.chain(releases) {
-            self.connection
-                .xtest_fake_input(event_type, keycode, CURRENT_TIME, self.root, 0, 0, 0)
+            self.focus
+                .connection()
+                .xtest_fake_input(
+                    event_type,
+                    keycode,
+                    CURRENT_TIME,
+                    self.focus.root(),
+                    0,
+                    0,
+                    0,
+                )
                 .map_err(|request_error| request_error.to_string())?
                 .check()
                 .map_err(|input_error| format!("XTEST refused a key event: {input_error}"))?;
@@ -252,27 +213,34 @@ impl X11Session {
     }
 
     fn keycodes_for(&self, keysyms: &[Keysym]) -> Result<Vec<Keycode>, String> {
-        let setup = self.connection.setup();
-        let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
-        let mapping = self
-            .connection
-            .get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)
-            .map_err(|request_error| request_error.to_string())?
-            .reply()
-            .map_err(|reply_error| reply_error.to_string())?;
-        keysyms
-            .iter()
-            .map(|keysym| {
-                keycode_for(
-                    *keysym,
-                    min_keycode,
-                    mapping.keysyms_per_keycode,
-                    &mapping.keysyms,
-                )
-                .ok_or_else(|| format!("no key on this keyboard produces keysym {keysym:#x}"))
-            })
-            .collect()
+        keycodes_on_keyboard(self.focus.connection(), keysyms)
     }
+}
+
+/// The keycodes that produce `keysyms` on the current keyboard layout, in order.
+pub(crate) fn keycodes_on_keyboard(
+    connection: &RustConnection,
+    keysyms: &[Keysym],
+) -> Result<Vec<Keycode>, String> {
+    let setup = connection.setup();
+    let (min_keycode, max_keycode) = (setup.min_keycode, setup.max_keycode);
+    let mapping = connection
+        .get_keyboard_mapping(min_keycode, max_keycode - min_keycode + 1)
+        .map_err(|request_error| request_error.to_string())?
+        .reply()
+        .map_err(|reply_error| reply_error.to_string())?;
+    keysyms
+        .iter()
+        .map(|keysym| {
+            keycode_for(
+                *keysym,
+                min_keycode,
+                mapping.keysyms_per_keycode,
+                &mapping.keysyms,
+            )
+            .ok_or_else(|| format!("no key on this keyboard produces keysym {keysym:#x}"))
+        })
+        .collect()
 }
 
 #[cfg(test)]

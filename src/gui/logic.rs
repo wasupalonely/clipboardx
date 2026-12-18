@@ -28,19 +28,31 @@ fn picker_keys_for(event: &Event) -> Vec<KeyEvent> {
     }
 }
 
-/// Keys that do not arrive as text. Plain letters are skipped here because egui also
-/// reports them as `Event::Text`.
+/// Keys that do not arrive as text. Letters, digits and Space also arrive as
+/// `Event::Text` unless Ctrl is held, so they are mapped only with Ctrl; that is also
+/// the only way a picker binding may use them.
 fn special_key(key: Key, modifiers: Modifiers) -> Option<KeyEvent> {
     let code = match key {
         Key::Enter => KeyCode::Enter,
         Key::Escape => KeyCode::Esc,
+        Key::Tab => KeyCode::Tab,
+        Key::Backspace => KeyCode::Backspace,
+        Key::Delete => KeyCode::Delete,
+        Key::Insert => KeyCode::Insert,
+        Key::Home => KeyCode::Home,
+        Key::End => KeyCode::End,
+        Key::PageUp => KeyCode::PageUp,
+        Key::PageDown => KeyCode::PageDown,
         Key::ArrowUp => KeyCode::Up,
         Key::ArrowDown => KeyCode::Down,
-        Key::Backspace => KeyCode::Backspace,
-        Key::P if modifiers.ctrl => KeyCode::Char('p'),
-        Key::N if modifiers.ctrl => KeyCode::Char('n'),
-        Key::U if modifiers.ctrl => KeyCode::Char('u'),
-        _ => return None,
+        Key::ArrowLeft => KeyCode::Left,
+        Key::ArrowRight => KeyCode::Right,
+        Key::Space if modifiers.ctrl => KeyCode::Char(' '),
+        other => match function_number(other) {
+            Some(number) => KeyCode::F(number),
+            None if modifiers.ctrl => KeyCode::Char(alphanumeric_of(other)?),
+            None => return None,
+        },
     };
     let mut picker_modifiers = KeyModifiers::NONE;
     if modifiers.ctrl {
@@ -49,7 +61,24 @@ fn special_key(key: Key, modifiers: Modifiers) -> Option<KeyEvent> {
     if modifiers.alt {
         picker_modifiers |= KeyModifiers::ALT;
     }
+    if modifiers.shift {
+        picker_modifiers |= KeyModifiers::SHIFT;
+    }
     Some(KeyEvent::new(code, picker_modifiers))
+}
+
+fn function_number(key: Key) -> Option<u8> {
+    let number: u8 = key.name().strip_prefix('F')?.parse().ok()?;
+    (1..=12).contains(&number).then_some(number)
+}
+
+/// The lowercase letter or digit a key is named after (`Key::K` is "K", `Key::Num7` is "7").
+fn alphanumeric_of(key: Key) -> Option<char> {
+    let mut characters = key.name().chars();
+    match (characters.next(), characters.next()) {
+        (Some(only), None) if only.is_ascii_alphanumeric() => Some(only.to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 /// Tells when the window lost the focus it once had. A window that never got the
@@ -83,6 +112,10 @@ pub(crate) fn scroll_to_show_row(
 ) -> f32 {
     let row_top = row as f32 * row_height;
     let row_bottom = row_top + row_height;
+    if view_height <= 0.0 {
+        // Not measured yet (first frame): nothing is known to fit, so show it at the top.
+        return row_top;
+    }
     if row_top < offset {
         row_top
     } else if row_bottom > offset + view_height {
@@ -184,6 +217,56 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             ]
         );
+    }
+
+    #[test]
+    fn before_the_list_is_measured_the_selected_row_goes_to_the_top() {
+        // The first frame has no view height yet; scrolling "to fit" would hide row 0.
+        assert_eq!(scroll_to_show_row(0, 29.0, 0.0, 0.0), 0.0);
+        assert_eq!(scroll_to_show_row(3, 29.0, 0.0, 0.0), 87.0);
+    }
+
+    #[test]
+    fn every_bindable_key_reaches_the_picker_with_its_modifiers() {
+        let events = [
+            key(Key::Tab, Modifiers::NONE),
+            key(Key::Tab, Modifiers::SHIFT),
+            key(Key::F5, Modifiers::NONE),
+            key(Key::PageDown, Modifiers::NONE),
+            key(Key::Delete, Modifiers::NONE),
+            key(Key::J, Modifiers::CTRL),
+            key(Key::K, Modifiers::CTRL | Modifiers::SHIFT),
+            key(Key::Num7, Modifiers::CTRL),
+            key(Key::Space, Modifiers::CTRL),
+        ];
+
+        assert_eq!(
+            to_picker_keys(&events),
+            vec![
+                plain(KeyCode::Tab),
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
+                plain(KeyCode::F(5)),
+                plain(KeyCode::PageDown),
+                plain(KeyCode::Delete),
+                KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+                KeyEvent::new(
+                    KeyCode::Char('k'),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
+                ),
+                KeyEvent::new(KeyCode::Char('7'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL),
+            ]
+        );
+    }
+
+    #[test]
+    fn space_without_ctrl_is_left_to_the_text_event() {
+        let events = [
+            key(Key::Space, Modifiers::NONE),
+            key(Key::J, Modifiers::ALT),
+        ];
+
+        assert_eq!(to_picker_keys(&events), vec![]);
     }
 
     #[test]
