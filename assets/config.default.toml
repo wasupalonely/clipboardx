@@ -1,0 +1,20 @@
+# clipboardx configuration
+#
+# Every value is optional: delete a line to go back to its default.
+# Values outside the allowed range are adjusted to the nearest limit
+# and a warning is printed when clipboardx starts.
+
+[history]
+# How many clipboard entries to keep. Oldest entries are removed first.
+# Allowed: 1 to 10000. Default: 100.
+max_entries = 100
+
+# Largest single entry to store, in kilobytes. Bigger copies are skipped.
+# Allowed: 1 to 10240 (10 MB). Default: 1024 (1 MB).
+max_entry_size_kb = 1024
+
+[daemon]
+# How often the clipboard watcher checks for changes, in milliseconds.
+# Lower is more responsive; higher uses slightly less CPU.
+# Allowed: 50 to 2000. Default: 100.
+watch_interval_ms = 100

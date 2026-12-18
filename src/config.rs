@@ -1,0 +1,453 @@
+//! User configuration loaded from a TOML file.
+//!
+//! The user chooses the values, but the program enforces hard limits:
+//! out-of-range numbers are clamped (with a warning) so a typo such as
+//! `max_entries = 1000000` can never make clipboardx unusable.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// Commented config written on first run; also the source of truth for defaults.
+pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
+
+pub const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
+pub const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
+pub const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
+
+const DEFAULT_MAX_ENTRIES: u64 = 100;
+const DEFAULT_MAX_ENTRY_SIZE_KB: u64 = 1_024;
+const DEFAULT_WATCH_INTERVAL_MS: u64 = 100;
+
+/// Validated settings, always inside their allowed ranges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub max_entries: usize,
+    pub max_entry_bytes: usize,
+    pub watch_interval_ms: u64,
+}
+
+/// A setting the user asked for that had to be adjusted to fit its limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigWarning {
+    pub setting: &'static str,
+    pub requested: u64,
+    pub applied: u64,
+}
+
+impl fmt::Display for ConfigWarning {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let direction = if self.requested > self.applied {
+            "above the maximum"
+        } else {
+            "below the minimum"
+        };
+        write!(
+            formatter,
+            "{} = {} is {direction}; using {}",
+            self.setting, self.requested, self.applied
+        )
+    }
+}
+
+/// Result of loading: the usable config plus anything the user should know about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub warnings: Vec<ConfigWarning>,
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Read {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Create {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, source } => {
+                write!(formatter, "cannot read config {}: {source}", path.display())
+            }
+            Self::Create { path, source } => {
+                write!(
+                    formatter,
+                    "cannot create config {}: {source}",
+                    path.display()
+                )
+            }
+            Self::Parse { path, source } => {
+                write!(formatter, "invalid config {}:\n{source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read { source, .. } | Self::Create { source, .. } => Some(source),
+            Self::Parse { source, .. } => Some(source),
+        }
+    }
+}
+
+/// Raw file shape. Unknown keys are rejected so a misspelled setting fails loudly
+/// instead of being silently ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    history: RawHistory,
+    daemon: RawDaemon,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawHistory {
+    max_entries: u64,
+    max_entry_size_kb: u64,
+}
+
+impl Default for RawHistory {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_entry_size_kb: DEFAULT_MAX_ENTRY_SIZE_KB,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawDaemon {
+    watch_interval_ms: u64,
+}
+
+impl Default for RawDaemon {
+    fn default() -> Self {
+        Self {
+            watch_interval_ms: DEFAULT_WATCH_INTERVAL_MS,
+        }
+    }
+}
+
+/// Parses config text, applying defaults for missing keys and clamping out-of-range values.
+pub fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
+    let raw: RawConfig = toml::from_str(toml_text)?;
+    let mut warnings = Vec::new();
+
+    let max_entries = clamp_setting(
+        "history.max_entries",
+        raw.history.max_entries,
+        MAX_ENTRIES_RANGE,
+        &mut warnings,
+    );
+    let max_entry_size_kb = clamp_setting(
+        "history.max_entry_size_kb",
+        raw.history.max_entry_size_kb,
+        MAX_ENTRY_SIZE_KB_RANGE,
+        &mut warnings,
+    );
+    let watch_interval_ms = clamp_setting(
+        "daemon.watch_interval_ms",
+        raw.daemon.watch_interval_ms,
+        WATCH_INTERVAL_MS_RANGE,
+        &mut warnings,
+    );
+
+    let config = Config {
+        max_entries: to_usize(max_entries),
+        max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
+        watch_interval_ms,
+    };
+    Ok(LoadedConfig { config, warnings })
+}
+
+fn clamp_setting(
+    setting: &'static str,
+    requested: u64,
+    allowed: RangeInclusive<u64>,
+    warnings: &mut Vec<ConfigWarning>,
+) -> u64 {
+    let applied = requested.clamp(*allowed.start(), *allowed.end());
+    if applied != requested {
+        warnings.push(ConfigWarning {
+            setting,
+            requested,
+            applied,
+        });
+    }
+    applied
+}
+
+/// Clamped values are at most ~10 million, which fits `usize` on every supported platform.
+fn to_usize(clamped_value: u64) -> usize {
+    usize::try_from(clamped_value).unwrap_or(usize::MAX)
+}
+
+/// Reads the config at `path`, creating it from the default template if it does not exist.
+pub fn load_or_create(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    let toml_text = match fs::read_to_string(path) {
+        Ok(existing_text) => existing_text,
+        Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
+            write_default_template(path)?;
+            DEFAULT_CONFIG_TEMPLATE.to_owned()
+        }
+        Err(read_error) => {
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source: read_error,
+            });
+        }
+    };
+
+    parse(&toml_text).map_err(|parse_error| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source: parse_error,
+    })
+}
+
+fn write_default_template(path: &Path) -> Result<(), ConfigError> {
+    let to_create_error = |source| ConfigError::Create {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    if let Some(parent_dir) = path.parent() {
+        fs::create_dir_all(parent_dir).map_err(to_create_error)?;
+    }
+
+    // `create_new` never overwrites: if another process created the file meanwhile, keep theirs.
+    let mut config_file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(config_file) => config_file,
+        Err(open_error) if open_error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(open_error) => return Err(to_create_error(open_error)),
+    };
+    io::Write::write_all(&mut config_file, DEFAULT_CONFIG_TEMPLATE.as_bytes())
+        .map_err(to_create_error)
+}
+
+/// Config location following the XDG spec: `$XDG_CONFIG_HOME/clipboardx/config.toml`,
+/// falling back to `$HOME/.config/clipboardx/config.toml`.
+pub fn default_path() -> Option<PathBuf> {
+    let xdg_config_home = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    resolve_path(xdg_config_home.as_deref(), home.as_deref())
+}
+
+fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    let config_base = xdg_config_home
+        .map(PathBuf::from)
+        .filter(|xdg_dir| xdg_dir.is_absolute())
+        .or_else(|| {
+            home.filter(|home_dir| !home_dir.is_empty())
+                .map(|home_dir| Path::new(home_dir).join(".config"))
+        })?;
+
+    Some(config_base.join("clipboardx").join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Config {
+        Config {
+            max_entries: 100,
+            max_entry_bytes: 1_024 * 1_024,
+            watch_interval_ms: 100,
+        }
+    }
+
+    #[test]
+    fn default_template_parses_to_defaults_without_warnings() {
+        let loaded = parse(DEFAULT_CONFIG_TEMPLATE).unwrap();
+
+        assert_eq!(loaded.config, defaults());
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn empty_file_uses_defaults() {
+        let loaded = parse("").unwrap();
+
+        assert_eq!(loaded.config, defaults());
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn values_inside_range_are_used_as_given() {
+        let loaded = parse(
+            "[history]\nmax_entries = 500\nmax_entry_size_kb = 64\n[daemon]\nwatch_interval_ms = 250\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            loaded.config,
+            Config {
+                max_entries: 500,
+                max_entry_bytes: 64 * 1_024,
+                watch_interval_ms: 250,
+            }
+        );
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn missing_keys_keep_their_defaults() {
+        let loaded = parse("[history]\nmax_entries = 20\n").unwrap();
+
+        assert_eq!(loaded.config.max_entries, 20);
+        assert_eq!(loaded.config.max_entry_bytes, defaults().max_entry_bytes);
+        assert_eq!(
+            loaded.config.watch_interval_ms,
+            defaults().watch_interval_ms
+        );
+    }
+
+    #[test]
+    fn max_entries_above_limit_is_clamped_with_warning() {
+        let loaded = parse("[history]\nmax_entries = 1000000\n").unwrap();
+
+        assert_eq!(loaded.config.max_entries, 10_000);
+        assert_eq!(
+            loaded.warnings,
+            vec![ConfigWarning {
+                setting: "history.max_entries",
+                requested: 1_000_000,
+                applied: 10_000,
+            }]
+        );
+        assert_eq!(
+            loaded.warnings[0].to_string(),
+            "history.max_entries = 1000000 is above the maximum; using 10000"
+        );
+    }
+
+    #[test]
+    fn values_below_minimum_are_clamped_with_warnings() {
+        let loaded = parse(
+            "[history]\nmax_entries = 0\nmax_entry_size_kb = 0\n[daemon]\nwatch_interval_ms = 1\n",
+        )
+        .unwrap();
+
+        assert_eq!(loaded.config.max_entries, 1);
+        assert_eq!(loaded.config.max_entry_bytes, 1_024);
+        assert_eq!(loaded.config.watch_interval_ms, 50);
+        assert_eq!(loaded.warnings.len(), 3);
+        assert_eq!(
+            loaded.warnings[2].to_string(),
+            "daemon.watch_interval_ms = 1 is below the minimum; using 50"
+        );
+    }
+
+    #[test]
+    fn size_and_interval_above_limit_are_clamped() {
+        let loaded =
+            parse("[history]\nmax_entry_size_kb = 999999\n[daemon]\nwatch_interval_ms = 60000\n")
+                .unwrap();
+
+        assert_eq!(loaded.config.max_entry_bytes, 10_240 * 1_024);
+        assert_eq!(loaded.config.watch_interval_ms, 2_000);
+        assert_eq!(loaded.warnings.len(), 2);
+    }
+
+    #[test]
+    fn misspelled_key_is_rejected() {
+        let parse_error = parse("[history]\nmax_entires = 50\n").unwrap_err();
+
+        assert!(parse_error.to_string().contains("max_entires"));
+    }
+
+    #[test]
+    fn unknown_section_is_rejected() {
+        assert!(parse("[histroy]\nmax_entries = 50\n").is_err());
+    }
+
+    #[test]
+    fn negative_or_non_numeric_values_are_rejected() {
+        assert!(parse("[history]\nmax_entries = -5\n").is_err());
+        assert!(parse("[history]\nmax_entries = \"many\"\n").is_err());
+    }
+
+    #[test]
+    fn load_or_create_writes_template_when_file_is_missing() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("nested/dir/config.toml");
+
+        let loaded = load_or_create(&path).unwrap();
+
+        assert_eq!(loaded.config, defaults());
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TEMPLATE);
+    }
+
+    #[test]
+    fn load_or_create_reads_existing_file_without_overwriting_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("config.toml");
+        let user_text = "[history]\nmax_entries = 42\n";
+        fs::write(&path, user_text).unwrap();
+
+        let loaded = load_or_create(&path).unwrap();
+
+        assert_eq!(loaded.config.max_entries, 42);
+        assert_eq!(fs::read_to_string(&path).unwrap(), user_text);
+    }
+
+    #[test]
+    fn load_or_create_reports_path_on_invalid_file() {
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("config.toml");
+        fs::write(&path, "[history]\nmax_entires = 50\n").unwrap();
+
+        let load_error = load_or_create(&path).unwrap_err();
+
+        assert!(matches!(load_error, ConfigError::Parse { .. }));
+        assert!(load_error.to_string().contains(&path.display().to_string()));
+    }
+
+    #[test]
+    fn resolve_path_prefers_xdg_config_home() {
+        assert_eq!(
+            resolve_path(Some("/custom/config"), Some("/home/user")),
+            Some(PathBuf::from("/custom/config/clipboardx/config.toml"))
+        );
+    }
+
+    #[test]
+    fn resolve_path_falls_back_to_home_when_xdg_is_empty_or_relative() {
+        let expected = Some(PathBuf::from("/home/user/.config/clipboardx/config.toml"));
+
+        assert_eq!(resolve_path(None, Some("/home/user")), expected);
+        assert_eq!(resolve_path(Some(""), Some("/home/user")), expected);
+        // The XDG spec says relative paths must be ignored.
+        assert_eq!(
+            resolve_path(Some("relative/dir"), Some("/home/user")),
+            expected
+        );
+    }
+
+    #[test]
+    fn resolve_path_is_none_without_any_base_directory() {
+        assert_eq!(resolve_path(None, None), None);
+        assert_eq!(resolve_path(None, Some("")), None);
+    }
+}
