@@ -13,6 +13,10 @@ max_entries = 100
 # Allowed: 1 to 10240 (10 MB). Default: 1024 (1 MB).
 max_entry_size_kb = 1024
 
+# Largest single image to store, in kilobytes of PNG. Bigger images are skipped.
+# Allowed: 1 to 51200 (50 MB). Default: 5120 (5 MB).
+max_image_size_kb = 5120
+
 [daemon]
 # How often the clipboard watcher checks for changes, in milliseconds.
 # Lower is more responsive; higher uses slightly less CPU.

@@ -7,131 +7,37 @@
 //! On X11 the program that sets the clipboard must stay alive to serve pastes,
 //! which is why copying goes through the daemon instead of the short-lived picker.
 
-use std::io;
+mod backend;
+mod watcher;
+
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
 
 use arboard::Clipboard;
-use clipboard_master::{CallbackResult, ClipboardHandler, Master};
+use clipboard_master::Master;
 
+use self::backend::HistoryBackend;
+use self::watcher::ClipboardWatcher;
 use crate::config::{self, Config};
-use crate::history::{PushOutcome, preview};
-use crate::ipc::{DaemonBackend, SocketServer, WireEntry, entry_id, wire_entry};
+use crate::domain::history::SizeLimits;
+use crate::domain::recorder::Recorder;
+use crate::ipc::server::SocketServer;
 use crate::paths;
-use crate::recorder::Recorder;
-use crate::sqlite_store::SqliteStore;
+use crate::storage::image_store::ImageStore;
+use crate::storage::sqlite_store::SqliteStore;
 
-const PREVIEW_MAX_CHARS: usize = 80;
+/// The recorder wired to the real adapters: SQLite rows and on-disk image files.
+type DaemonRecorder = Recorder<SqliteStore, ImageStore>;
 
-type SharedRecorder = Arc<Mutex<Recorder<SqliteStore>>>;
+type SharedRecorder = Arc<Mutex<DaemonRecorder>>;
 
 /// Locks the shared history. A poisoned lock means another thread panicked mid-update;
 /// the history itself is still usable, so recover it instead of crashing the daemon.
-fn lock_recorder(recorder: &SharedRecorder) -> MutexGuard<'_, Recorder<SqliteStore>> {
+fn lock_recorder(recorder: &SharedRecorder) -> MutexGuard<'_, DaemonRecorder> {
     recorder
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Reacts to clipboard change notifications by reading the new value into the history.
-struct ClipboardWatcher {
-    clipboard: Clipboard,
-    recorder: SharedRecorder,
-    config: Config,
-}
-
-impl ClipboardWatcher {
-    fn report(&self, outcome: PushOutcome, content: &str, stored: usize) {
-        let label = match outcome {
-            PushOutcome::Added => "new",
-            PushOutcome::MovedToFront => "repeat",
-            PushOutcome::Ignored => return,
-            PushOutcome::TooLarge => {
-                eprintln!(
-                    "[ skip ] entry of {} KB exceeds history.max_entry_size_kb ({} KB)",
-                    content.len().div_ceil(1_024),
-                    self.config.max_entry_bytes / 1_024
-                );
-                return;
-            }
-        };
-        println!(
-            "[{label:>6}] ({stored} stored) {}",
-            preview(content, PREVIEW_MAX_CHARS)
-        );
-    }
-}
-
-impl ClipboardHandler for ClipboardWatcher {
-    fn on_clipboard_change(&mut self) -> CallbackResult {
-        match self.clipboard.get_text() {
-            Ok(text) => {
-                let mut recorder = lock_recorder(&self.recorder);
-                let recorded = recorder.record(text.clone());
-                let stored = recorder.history().len();
-                drop(recorder);
-
-                match recorded {
-                    Ok(outcome) => self.report(outcome, &text, stored),
-                    // The value is still in memory for this session; only persistence failed.
-                    Err(store_error) => eprintln!("[ error] could not save entry: {store_error}"),
-                }
-            }
-            // Images and other non-text formats arrive here; they are supported in a later phase.
-            Err(arboard::Error::ContentNotAvailable) => {
-                eprintln!("[ skip ] clipboard holds non-text content");
-            }
-            Err(read_error) => {
-                eprintln!("[ error] could not read clipboard: {read_error}");
-            }
-        }
-        CallbackResult::Next
-    }
-
-    // The library default (500 ms) drops changes when the user copies several things quickly.
-    fn sleep_interval(&self) -> Duration {
-        Duration::from_millis(self.config.watch_interval_ms)
-    }
-
-    fn on_clipboard_error(&mut self, watch_error: io::Error) -> CallbackResult {
-        eprintln!("[ error] clipboard watcher failed: {watch_error}");
-        CallbackResult::StopWithError(watch_error)
-    }
-}
-
-/// Answers client requests from the shared history.
-struct HistoryBackend {
-    recorder: SharedRecorder,
-    clipboard: Mutex<Clipboard>,
-}
-
-impl DaemonBackend for HistoryBackend {
-    fn list(&self, limit: usize) -> Result<Vec<WireEntry>, String> {
-        let recorder = lock_recorder(&self.recorder);
-        Ok(recorder
-            .history()
-            .iter()
-            .take(limit)
-            .map(wire_entry)
-            .collect())
-    }
-
-    fn copy(&self, id: &str) -> Result<(), String> {
-        let content = lock_recorder(&self.recorder)
-            .history()
-            .iter()
-            .find(|entry| entry_id(&entry.content) == id)
-            .map(|entry| entry.content.clone())
-            .ok_or("no history entry with that id; it may have been removed")?;
-
-        // Setting the clipboard triggers the watcher, which moves this entry to the front.
-        self.clipboard
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_text(content)
-            .map_err(|set_error| format!("cannot set clipboard: {set_error}"))
-    }
 }
 
 fn load_config() -> Result<Config, String> {
@@ -148,13 +54,18 @@ fn load_config() -> Result<Config, String> {
     Ok(loaded.config)
 }
 
-fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
+fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, String> {
     let db_path = paths::history_db()
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
 
     let store = SqliteStore::open(&db_path).map_err(|store_error| store_error.to_string())?;
-    let (recorder, removed) = Recorder::open(store, config.max_entries, config.max_entry_bytes)
-        .map_err(|store_error| store_error.to_string())?;
+    let images = ImageStore::open(images_dir).map_err(|store_error| store_error.to_string())?;
+    let limits = SizeLimits {
+        max_text_bytes: config.max_entry_bytes,
+        max_image_bytes: config.max_image_bytes,
+    };
+    let (recorder, removed) = Recorder::open(store, images, config.max_entries, limits)
+        .map_err(|recorder_error| recorder_error.to_string())?;
 
     println!(
         "clipboardx: history {} ({} entries restored)",
@@ -163,6 +74,17 @@ fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
     );
     if removed > 0 {
         eprintln!("[ warn ] removed {removed} old entries to respect history.max_entries");
+    }
+    // Crashes or failed deletions can leave image files no entry refers to.
+    match recorder.remove_orphan_images() {
+        Ok(0) => {}
+        Ok(orphans) => eprintln!("[ warn ] removed {orphans} unreferenced image files"),
+        Err(cleanup_error) => {
+            eprintln!(
+                "[ warn ] could not clean {}: {cleanup_error}",
+                images_dir.display()
+            );
+        }
     }
     Ok(recorder)
 }
@@ -179,7 +101,9 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     let config = load_config()?;
     // Bind first: if another daemon is running, stop before touching the database.
     let server = bind_socket()?;
-    let recorder: SharedRecorder = Arc::new(Mutex::new(open_recorder(&config)?));
+    let images_dir = paths::images_dir()
+        .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
+    let recorder: SharedRecorder = Arc::new(Mutex::new(open_recorder(&config, &images_dir)?));
 
     let open_clipboard = |purpose: &str| {
         Clipboard::new()
@@ -187,6 +111,7 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     };
     let backend = HistoryBackend {
         recorder: Arc::clone(&recorder),
+        images_dir,
         clipboard: Mutex::new(open_clipboard("serving copies")?),
     };
     let watcher = ClipboardWatcher {

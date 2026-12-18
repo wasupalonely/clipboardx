@@ -13,27 +13,31 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 /// Commented config written on first run; also the source of truth for defaults.
-pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
+pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
 
-pub const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
-pub const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
-pub const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
+pub(crate) const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
+pub(crate) const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
+pub(crate) const MAX_IMAGE_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=51_200;
+pub(crate) const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
 
 const DEFAULT_MAX_ENTRIES: u64 = 100;
 const DEFAULT_MAX_ENTRY_SIZE_KB: u64 = 1_024;
+// Screenshots routinely exceed the 1 MB text default, so images get their own limit.
+const DEFAULT_MAX_IMAGE_SIZE_KB: u64 = 5_120;
 const DEFAULT_WATCH_INTERVAL_MS: u64 = 100;
 
 /// Validated settings, always inside their allowed ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
     pub max_entries: usize,
     pub max_entry_bytes: usize,
+    pub max_image_bytes: usize,
     pub watch_interval_ms: u64,
 }
 
 /// A setting the user asked for that had to be adjusted to fit its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigWarning {
+pub(crate) struct ConfigWarning {
     pub setting: &'static str,
     pub requested: u64,
     pub applied: u64,
@@ -56,13 +60,13 @@ impl fmt::Display for ConfigWarning {
 
 /// Result of loading: the usable config plus anything the user should know about.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedConfig {
+pub(crate) struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<ConfigWarning>,
 }
 
 #[derive(Debug)]
-pub enum ConfigError {
+pub(crate) enum ConfigError {
     Read {
         path: PathBuf,
         source: io::Error,
@@ -120,6 +124,7 @@ struct RawConfig {
 struct RawHistory {
     max_entries: u64,
     max_entry_size_kb: u64,
+    max_image_size_kb: u64,
 }
 
 impl Default for RawHistory {
@@ -127,6 +132,7 @@ impl Default for RawHistory {
         Self {
             max_entries: DEFAULT_MAX_ENTRIES,
             max_entry_size_kb: DEFAULT_MAX_ENTRY_SIZE_KB,
+            max_image_size_kb: DEFAULT_MAX_IMAGE_SIZE_KB,
         }
     }
 }
@@ -146,7 +152,7 @@ impl Default for RawDaemon {
 }
 
 /// Parses config text, applying defaults for missing keys and clamping out-of-range values.
-pub fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
+pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
     let raw: RawConfig = toml::from_str(toml_text)?;
     let mut warnings = Vec::new();
 
@@ -162,6 +168,12 @@ pub fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
         MAX_ENTRY_SIZE_KB_RANGE,
         &mut warnings,
     );
+    let max_image_size_kb = clamp_setting(
+        "history.max_image_size_kb",
+        raw.history.max_image_size_kb,
+        MAX_IMAGE_SIZE_KB_RANGE,
+        &mut warnings,
+    );
     let watch_interval_ms = clamp_setting(
         "daemon.watch_interval_ms",
         raw.daemon.watch_interval_ms,
@@ -172,6 +184,7 @@ pub fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
     let config = Config {
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
+        max_image_bytes: to_usize(max_image_size_kb * 1_024),
         watch_interval_ms,
     };
     Ok(LoadedConfig { config, warnings })
@@ -200,7 +213,7 @@ fn to_usize(clamped_value: u64) -> usize {
 }
 
 /// Reads the config at `path`, creating it from the default template if it does not exist.
-pub fn load_or_create(path: &Path) -> Result<LoadedConfig, ConfigError> {
+pub(crate) fn load_or_create(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let toml_text = match fs::read_to_string(path) {
         Ok(existing_text) => existing_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
@@ -245,12 +258,6 @@ fn write_default_template(path: &Path) -> Result<(), ConfigError> {
         .map_err(to_create_error)
 }
 
-/// Config location following the XDG spec: `$XDG_CONFIG_HOME/clipboardx/config.toml`,
-/// falling back to `$HOME/.config/clipboardx/config.toml`.
-pub fn default_path() -> Option<PathBuf> {
-    crate::paths::config_file()
-}
-
 #[cfg(test)]
 fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let config_base = crate::paths::resolve_base_dir(xdg_config_home, home, ".config")?;
@@ -265,8 +272,31 @@ mod tests {
         Config {
             max_entries: 100,
             max_entry_bytes: 1_024 * 1_024,
+            max_image_bytes: 5_120 * 1_024,
             watch_interval_ms: 100,
         }
+    }
+
+    #[test]
+    fn max_image_size_inside_range_is_used_as_given() {
+        let loaded = parse("[history]\nmax_image_size_kb = 2048\n").unwrap();
+
+        assert_eq!(loaded.config.max_image_bytes, 2_048 * 1_024);
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn max_image_size_outside_range_is_clamped_with_warning() {
+        let too_big = parse("[history]\nmax_image_size_kb = 1000000\n").unwrap();
+        let too_small = parse("[history]\nmax_image_size_kb = 0\n").unwrap();
+
+        assert_eq!(too_big.config.max_image_bytes, 51_200 * 1_024);
+        assert_eq!(
+            too_big.warnings[0].to_string(),
+            "history.max_image_size_kb = 1000000 is above the maximum; using 51200"
+        );
+        assert_eq!(too_small.config.max_image_bytes, 1_024);
+        assert_eq!(too_small.warnings.len(), 1);
     }
 
     #[test]
@@ -297,6 +327,7 @@ mod tests {
             Config {
                 max_entries: 500,
                 max_entry_bytes: 64 * 1_024,
+                max_image_bytes: 5_120 * 1_024,
                 watch_interval_ms: 250,
             }
         );

@@ -5,18 +5,23 @@ use std::path::{Path, PathBuf};
 const APP_DIR: &str = "clipboardx";
 
 /// `$XDG_DATA_HOME/clipboardx/history.db`, falling back to `~/.local/share/clipboardx/history.db`.
-pub fn history_db() -> Option<PathBuf> {
+pub(crate) fn history_db() -> Option<PathBuf> {
     app_file("XDG_DATA_HOME", ".local/share", "history.db")
 }
 
+/// `$XDG_DATA_HOME/clipboardx/images`, next to the history database.
+pub(crate) fn images_dir() -> Option<PathBuf> {
+    app_file("XDG_DATA_HOME", ".local/share", "images")
+}
+
 /// `$XDG_CONFIG_HOME/clipboardx/config.toml`, falling back to `~/.config/clipboardx/config.toml`.
-pub fn config_file() -> Option<PathBuf> {
+pub(crate) fn config_file() -> Option<PathBuf> {
     app_file("XDG_CONFIG_HOME", ".config", "config.toml")
 }
 
 /// `$XDG_RUNTIME_DIR/clipboardx/daemon.sock`. There is no fallback: the runtime dir is
 /// per-user, private and wiped at logout, which is exactly what a socket needs.
-pub fn daemon_socket() -> Option<PathBuf> {
+pub(crate) fn daemon_socket() -> Option<PathBuf> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
     socket_in(&runtime_dir)
 }
@@ -95,5 +100,15 @@ mod tests {
     fn no_base_directory_without_xdg_or_home() {
         assert_eq!(resolve_base_dir(None, None, ".config"), None);
         assert_eq!(resolve_base_dir(None, Some(""), ".config"), None);
+    }
+
+    #[test]
+    fn images_dir_sits_next_to_the_history_database() {
+        let database = history_db();
+
+        assert_eq!(
+            images_dir(),
+            database.map(|db_path| db_path.with_file_name("images"))
+        );
     }
 }

@@ -1,9 +1,7 @@
-pub mod config;
+pub(crate) mod config;
 pub mod daemon;
-pub mod history;
-pub mod ipc;
-pub mod paths;
+pub(crate) mod domain;
+pub(crate) mod ipc;
+pub(crate) mod paths;
 pub mod picker;
-pub mod picker_state;
-pub mod recorder;
-pub mod sqlite_store;
+pub(crate) mod storage;

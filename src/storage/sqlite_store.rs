@@ -20,18 +20,24 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::history::{ClipboardEntry, content_hash, from_unix_millis, to_unix_millis};
-use crate::recorder::HistoryStore;
+use crate::domain::history::{
+    ClipboardEntry, EntryContent, ImageInfo, from_unix_millis, to_unix_millis,
+};
+use crate::domain::recorder::{HistoryStore, Trimmed};
 
 /// Bump when the schema changes, and add the matching step to `migrate`.
-pub const SCHEMA_VERSION: i64 = 1;
+pub(crate) const SCHEMA_VERSION: i64 = 2;
 
-const DB_FILE_MODE: u32 = 0o600;
-const DB_DIR_MODE: u32 = 0o700;
+/// Permissions for every file holding clipboard data (database, images).
+pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
+const PRIVATE_DIR_MODE: u32 = 0o700;
+
+const KIND_TEXT: &str = "text";
+const KIND_IMAGE: &str = "image";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-pub enum StoreError {
+pub(crate) enum StoreError {
     Io { path: PathBuf, source: io::Error },
     Sqlite(rusqlite::Error),
     UnsupportedSchema { found: i64, supported: i64 },
@@ -75,7 +81,7 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-pub struct SqliteStore {
+pub(crate) struct SqliteStore {
     connection: Connection,
 }
 
@@ -105,27 +111,36 @@ fn prepare_private_file(path: &Path) -> Result<(), StoreError> {
     };
 
     if let Some(parent_dir) = path.parent() {
-        fs::create_dir_all(parent_dir).map_err(io_error)?;
-        refuse_symlink(parent_dir)?;
-        fs::set_permissions(parent_dir, fs::Permissions::from_mode(DB_DIR_MODE))
-            .map_err(io_error)?;
+        prepare_private_dir(parent_dir)?;
     }
 
     let db_file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .mode(DB_FILE_MODE)
+        .mode(PRIVATE_FILE_MODE)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(io_error)?;
     // `mode` only applies when the file is new; tighten files created by older versions too.
     // Changing permissions through the open handle avoids racing a path swap.
     db_file
-        .set_permissions(fs::Permissions::from_mode(DB_FILE_MODE))
+        .set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))
         .map_err(io_error)
 }
 
-fn refuse_symlink(path: &Path) -> Result<(), StoreError> {
+/// Creates `dir` if needed and makes it private (0700), refusing a symbolic link
+/// so a planted link cannot redirect where clipboard data is written.
+pub(crate) fn prepare_private_dir(dir: &Path) -> Result<(), StoreError> {
+    let io_error = |source| StoreError::Io {
+        path: dir.to_path_buf(),
+        source,
+    };
+    fs::create_dir_all(dir).map_err(io_error)?;
+    refuse_symlink(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE)).map_err(io_error)
+}
+
+pub(crate) fn refuse_symlink(path: &Path) -> Result<(), StoreError> {
     let metadata = fs::symlink_metadata(path).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
         source,
@@ -166,55 +181,118 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 1;",
         )?;
     }
+    if found < 2 {
+        // Images: `content` holds the image id (its PNG lives in the images directory)
+        // and the image columns describe it. Existing rows keep their text untouched.
+        transaction.execute_batch(
+            "ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'
+                 CHECK (kind IN ('text', 'image'));
+             ALTER TABLE entries ADD COLUMN image_width     INTEGER;
+             ALTER TABLE entries ADD COLUMN image_height    INTEGER;
+             ALTER TABLE entries ADD COLUMN image_png_bytes INTEGER;
+             PRAGMA user_version = 2;",
+        )?;
+    }
     // Dropping an uncommitted transaction rolls it back, so a failed step leaves no half schema.
     transaction.commit()?;
     Ok(())
 }
 
+/// SQLite integers are signed 64-bit; counts beyond that saturate.
 fn to_sql_limit(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
+}
+
+/// Reads one `entries` row selected as (kind, content, copied_at_ms, width, height, png_bytes).
+fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
+    let kind: String = row.get(0)?;
+    let content: String = row.get(1)?;
+    let entry_content = match kind.as_str() {
+        KIND_TEXT => EntryContent::Text(content),
+        KIND_IMAGE => EntryContent::Image(ImageInfo {
+            id: content,
+            width: row.get(3)?,
+            height: row.get(4)?,
+            png_bytes: usize::try_from(row.get::<_, i64>(5)?).map_err(|conversion_error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Integer,
+                    Box::new(conversion_error),
+                )
+            })?,
+        }),
+        unknown_kind => {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                format!("unknown entry kind {unknown_kind:?}").into(),
+            ));
+        }
+    };
+    Ok(ClipboardEntry {
+        content: entry_content,
+        copied_at: from_unix_millis(row.get(2)?),
+    })
 }
 
 impl HistoryStore for SqliteStore {
     type Error = StoreError;
 
     fn load_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, StoreError> {
-        let mut statement = self
-            .connection
-            .prepare("SELECT content, copied_at_ms FROM entries ORDER BY recency DESC LIMIT ?1")?;
-        let rows = statement.query_map([to_sql_limit(limit)], |row| {
-            Ok(ClipboardEntry {
-                content: row.get(0)?,
-                copied_at: from_unix_millis(row.get(1)?),
-            })
-        })?;
+        let mut statement = self.connection.prepare(
+            "SELECT kind, content, copied_at_ms, image_width, image_height, image_png_bytes
+             FROM entries ORDER BY recency DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([to_sql_limit(limit)], entry_from_row)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
 
     fn save(&mut self, entry: &ClipboardEntry) -> Result<(), StoreError> {
+        let (kind, content, image) = match &entry.content {
+            EntryContent::Text(text) => (KIND_TEXT, text.as_str(), None),
+            EntryContent::Image(image) => (KIND_IMAGE, image.id.as_str(), Some(image)),
+        };
         self.connection.execute(
-            "INSERT INTO entries (content_hash, content, copied_at_ms, recency)
-             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(recency), 0) + 1 FROM entries))
+            "INSERT INTO entries (content_hash, content, copied_at_ms, recency,
+                                  kind, image_width, image_height, image_png_bytes)
+             VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(recency), 0) + 1 FROM entries),
+                     ?4, ?5, ?6, ?7)
              ON CONFLICT (content_hash) DO UPDATE SET
                  copied_at_ms = excluded.copied_at_ms,
                  recency      = excluded.recency",
             params![
-                content_hash(&entry.content),
-                entry.content,
-                to_unix_millis(entry.copied_at)
+                entry.content.hash(),
+                content,
+                to_unix_millis(entry.copied_at),
+                kind,
+                image.map(|image| image.width),
+                image.map(|image| image.height),
+                image.map(|image| to_sql_limit(image.png_bytes)),
             ],
         )?;
         Ok(())
     }
 
-    fn trim_to(&mut self, max_entries: usize) -> Result<usize, StoreError> {
-        let removed = self.connection.execute(
+    fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, StoreError> {
+        // One transaction so the reported image ids are exactly the rows deleted.
+        let transaction = self.connection.transaction()?;
+        let image_ids = {
+            let mut statement = transaction.prepare(
+                "SELECT content FROM entries
+                 WHERE kind = 'image'
+                   AND id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
+            )?;
+            let rows = statement.query_map([to_sql_limit(max_entries)], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        let removed = transaction.execute(
             "DELETE FROM entries
              WHERE id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
             [to_sql_limit(max_entries)],
         )?;
-        Ok(removed)
+        transaction.commit()?;
+        Ok(Trimmed { removed, image_ids })
     }
 }
 
@@ -240,13 +318,160 @@ mod tests {
 
     fn entry_at(content: &str, millis: u64) -> ClipboardEntry {
         ClipboardEntry {
-            content: content.to_owned(),
+            content: content.into(),
             copied_at: UNIX_EPOCH + Duration::from_millis(millis),
         }
     }
 
-    fn contents(entries: &[ClipboardEntry]) -> Vec<&str> {
-        entries.iter().map(|entry| entry.content.as_str()).collect()
+    fn image_entry_at(image_id: &str, millis: u64) -> ClipboardEntry {
+        ClipboardEntry {
+            content: EntryContent::Image(ImageInfo {
+                id: image_id.to_owned(),
+                width: 1920,
+                height: 1080,
+                png_bytes: 4_242,
+            }),
+            copied_at: UNIX_EPOCH + Duration::from_millis(millis),
+        }
+    }
+
+    /// Text entries by content; image entries as `image:<id>`.
+    fn contents(entries: &[ClipboardEntry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match &entry.content {
+                EntryContent::Text(text) => text.clone(),
+                EntryContent::Image(image) => format!("image:{}", image.id),
+            })
+            .collect()
+    }
+
+    fn user_version(path: &Path) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Builds a database exactly as clipboardx 0.1 (schema v1) left it.
+    fn create_v1_database(path: &Path, newest_last: &[&str]) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE entries (
+                     id           INTEGER PRIMARY KEY,
+                     content_hash BLOB    NOT NULL UNIQUE,
+                     content      TEXT    NOT NULL,
+                     copied_at_ms INTEGER NOT NULL,
+                     recency      INTEGER NOT NULL
+                 );
+                 CREATE INDEX entries_by_recency ON entries (recency DESC);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        for (recency, content) in newest_last.iter().enumerate() {
+            connection
+                .execute(
+                    "INSERT INTO entries (content_hash, content, copied_at_ms, recency)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        crate::domain::history::content_hash(content),
+                        content,
+                        recency as i64 * 10,
+                        recency as i64 + 1
+                    ],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn v1_database_is_migrated_to_v2_keeping_text_entries() {
+        let db = test_db();
+        create_v1_database(&db.path, &["old", "ñandú\nnew"]);
+
+        let mut store = SqliteStore::open(&db.path).unwrap();
+
+        assert_eq!(user_version(&db.path), 2);
+        let loaded = store.load_recent(10).unwrap();
+        assert_eq!(contents(&loaded), vec!["ñandú\nnew", "old"]);
+        assert_eq!(loaded[0].copied_at, UNIX_EPOCH + Duration::from_millis(10));
+        let kinds: Vec<String> = Connection::open(&db.path)
+            .unwrap()
+            .prepare("SELECT kind FROM entries")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kinds, vec!["text", "text"]);
+
+        // Migrated rows keep deduplicating against new copies of the same text.
+        store.save(&entry_at("old", 99)).unwrap();
+        assert_eq!(
+            contents(&store.load_recent(10).unwrap()),
+            vec!["old", "ñandú\nnew"]
+        );
+    }
+
+    #[test]
+    fn new_database_is_created_at_schema_version_2() {
+        let db = test_db();
+
+        SqliteStore::open(&db.path).unwrap();
+
+        assert_eq!(user_version(&db.path), 2);
+    }
+
+    #[test]
+    fn image_entries_round_trip_and_deduplicate() {
+        let db = test_db();
+        let image_id = "ab".repeat(32);
+        let mut store = SqliteStore::open(&db.path).unwrap();
+
+        store.save(&image_entry_at(&image_id, 1)).unwrap();
+        store.save(&entry_at("text", 2)).unwrap();
+        store.save(&image_entry_at(&image_id, 3)).unwrap();
+
+        let loaded = store.load_recent(10).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], image_entry_at(&image_id, 3));
+    }
+
+    #[test]
+    fn text_equal_to_an_image_id_is_a_separate_entry() {
+        let db = test_db();
+        let image_id = "cd".repeat(32);
+        let mut store = SqliteStore::open(&db.path).unwrap();
+
+        store.save(&image_entry_at(&image_id, 1)).unwrap();
+        store.save(&entry_at(&image_id, 2)).unwrap();
+
+        assert_eq!(
+            contents(&store.load_recent(10).unwrap()),
+            vec![image_id.clone(), format!("image:{image_id}")]
+        );
+    }
+
+    #[test]
+    fn trim_to_reports_ids_of_removed_images_only() {
+        let db = test_db();
+        let removed_image = "01".repeat(32);
+        let kept_image = "02".repeat(32);
+        let mut store = SqliteStore::open(&db.path).unwrap();
+        store.save(&image_entry_at(&removed_image, 1)).unwrap();
+        store.save(&entry_at("old text", 2)).unwrap();
+        store.save(&image_entry_at(&kept_image, 3)).unwrap();
+
+        let trimmed = store.trim_to(1).unwrap();
+
+        assert_eq!(trimmed.removed, 2);
+        assert_eq!(trimmed.image_ids, vec![removed_image]);
+        assert_eq!(
+            contents(&store.load_recent(10).unwrap()),
+            vec![format!("image:{kept_image}")]
+        );
     }
 
     fn mode_of(path: &Path) -> u32 {
@@ -312,10 +537,10 @@ mod tests {
             store.save(&entry_at(content, index as u64)).unwrap();
         }
 
-        assert_eq!(store.trim_to(2).unwrap(), 2);
+        assert_eq!(store.trim_to(2).unwrap().removed, 2);
 
         assert_eq!(contents(&store.load_recent(10).unwrap()), vec!["d", "c"]);
-        assert_eq!(store.trim_to(2).unwrap(), 0);
+        assert_eq!(store.trim_to(2).unwrap().removed, 0);
     }
 
     #[test]
@@ -342,7 +567,7 @@ mod tests {
 
         store.save(&entry_at(content, 1)).unwrap();
 
-        assert_eq!(store.load_recent(1).unwrap()[0].content, content);
+        assert_eq!(store.load_recent(1).unwrap()[0].content, content.into());
     }
 
     #[test]

@@ -1,24 +1,20 @@
 //! Terminal picker: draws the history, reads keys, and asks the daemon to copy the choice.
 
+mod render;
+pub(crate) mod state;
+
 use std::io;
 use std::process::ExitCode;
-use std::time::SystemTime;
 
 use ratatui::DefaultTerminal;
-use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
-use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style, Stylize};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui_image::picker::Picker;
 
+use self::render::{ThumbnailCache, render};
+use self::state::{PickerAction, PickerState};
 use crate::config::MAX_ENTRIES_RANGE;
-use crate::history::{preview, to_unix_millis};
-use crate::ipc::{self, WireEntry};
+use crate::ipc::client;
 use crate::paths;
-use crate::picker_state::{PickerAction, PickerState};
-
-const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter copy · Ctrl+U clear · Esc quit ";
 
 /// Opens the picker and copies the chosen entry through the daemon.
 pub fn run() -> ExitCode {
@@ -27,7 +23,7 @@ pub fn run() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let entries = match ipc::list_entries(&socket, *MAX_ENTRIES_RANGE.end() as usize) {
+    let entries = match client::list_entries(&socket, *MAX_ENTRIES_RANGE.end() as usize) {
         Ok(entries) => entries,
         Err(list_error) => {
             eprintln!("{list_error}");
@@ -40,7 +36,10 @@ pub fn run() -> ExitCode {
     }
 
     let mut state = PickerState::new(entries);
-    let chosen_id = match ratatui::run(|terminal| event_loop(terminal, &mut state)) {
+    let chosen_id = match ratatui::run(|terminal| {
+        let mut thumbnails = ThumbnailCache::new(paths::images_dir());
+        event_loop(terminal, &mut state, &mut thumbnails)
+    }) {
         Ok(chosen_id) => chosen_id,
         Err(terminal_error) => {
             eprintln!("terminal error: {terminal_error}");
@@ -51,7 +50,7 @@ pub fn run() -> ExitCode {
     let Some(chosen_id) = chosen_id else {
         return ExitCode::SUCCESS;
     };
-    match ipc::copy_entry(&socket, &chosen_id) {
+    match client::copy_entry(&socket, &chosen_id) {
         Ok(()) => {
             eprintln!("copied to clipboard");
             ExitCode::SUCCESS
@@ -63,13 +62,39 @@ pub fn run() -> ExitCode {
     }
 }
 
+/// Asks the terminal which image protocol it speaks (Kitty, Sixel, iTerm2).
+/// The query writes escape codes and reads the reply from stdin, so it must run after
+/// raw mode is on and before the first key is read. Terminals that answer nothing
+/// useful, such as GNOME Terminal, get unicode half-blocks instead.
+fn detect_graphics() -> Picker {
+    if !should_query_terminal(|name| std::env::var_os(name).is_some()) {
+        return Picker::halfblocks();
+    }
+    Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+}
+
+/// VTE terminals (GNOME Terminal, Tilix, ...) never answer the graphics query, which
+/// would add a ~2 s timeout; terminals that identify themselves as graphics-capable
+/// are queried even when VTE variables leak into their environment.
+fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
+    let graphics_terminal = ["KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE", "ITERM_SESSION_ID"]
+        .iter()
+        .any(|name| is_set(name));
+    graphics_terminal || !is_set("VTE_VERSION")
+}
+
 /// Returns the chosen entry id, or `None` if the user quit.
 fn event_loop(
     terminal: &mut DefaultTerminal,
     state: &mut PickerState,
+    thumbnails: &mut ThumbnailCache,
 ) -> io::Result<Option<String>> {
     loop {
-        terminal.draw(|frame| render(frame, state))?;
+        // Outside `draw`: the query writes escape codes and reads the reply from stdin.
+        if thumbnails.needs_graphics() && state.selected_image_id().is_some() {
+            thumbnails.set_graphics(detect_graphics());
+        }
+        terminal.draw(|frame| render(frame, state, thumbnails))?;
 
         let Event::Key(key) = event::read()? else {
             continue;
@@ -86,146 +111,29 @@ fn event_loop(
     }
 }
 
-fn render(frame: &mut Frame, state: &PickerState) {
-    let [search_area, list_area, preview_area, help_area] = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(5),
-        Constraint::Percentage(35),
-        Constraint::Length(1),
-    ])
-    .areas(frame.area());
-
-    render_search(frame, state, search_area);
-    render_list(frame, state, list_area);
-    render_preview(frame, state, preview_area);
-    frame.render_widget(Line::from(HELP).dim(), help_area);
-}
-
-fn render_search(frame: &mut Frame, state: &PickerState, area: Rect) {
-    let counter = format!(" {}/{} ", state.match_count(), state.total_count());
-    let search = Paragraph::new(Line::from(vec![
-        Span::raw("> ").bold(),
-        Span::raw(state.query()),
-    ]))
-    .block(
-        Block::bordered()
-            .title(" clipboardx ")
-            .title_bottom(Line::from(counter).right_aligned()),
-    );
-    frame.render_widget(search, area);
-
-    // Show the text cursor right after the query, inside the border.
-    let query_width = u16::try_from(state.query().chars().count()).unwrap_or(u16::MAX);
-    let cursor_x = area.x.saturating_add(3).saturating_add(query_width);
-    frame.set_cursor_position((cursor_x.min(area.right().saturating_sub(2)), area.y + 1));
-}
-
-fn render_list(frame: &mut Frame, state: &PickerState, area: Rect) {
-    let now_ms = to_unix_millis(SystemTime::now());
-    // Border (2) + highlight symbol (2) + age column (8).
-    let text_width = usize::from(area.width).saturating_sub(12).max(10);
-
-    let items: Vec<ListItem> = state
-        .visible()
-        .map(|entry| {
-            ListItem::new(Line::from(vec![
-                Span::raw(format!("{:>6}  ", format_age(now_ms, entry.copied_at_ms))).dim(),
-                Span::raw(preview(&entry.preview, text_width)),
-            ]))
-        })
-        .collect();
-
-    let list = List::new(items)
-        .block(Block::bordered().title(" history "))
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
-        .highlight_symbol("▶ ");
-
-    let mut list_state = ListState::default().with_selected(state.selected_index());
-    frame.render_stateful_widget(list, area, &mut list_state);
-}
-
-fn render_preview(frame: &mut Frame, state: &PickerState, area: Rect) {
-    let (title, body) = match state.selected_entry() {
-        Some(entry) => (preview_title(entry), entry.preview.as_str()),
-        None => (" preview ".to_owned(), "no matches"),
-    };
-    let paragraph = Paragraph::new(body)
-        .wrap(Wrap { trim: false })
-        .block(Block::bordered().title(title));
-    frame.render_widget(paragraph, area);
-}
-
-fn preview_title(entry: &WireEntry) -> String {
-    if entry.size_bytes > entry.preview.len() {
-        format!(
-            " preview (first {} of {}) ",
-            format_size(entry.preview.len()),
-            format_size(entry.size_bytes)
-        )
-    } else {
-        format!(" preview ({}) ", format_size(entry.size_bytes))
-    }
-}
-
-/// Short relative age such as "now", "42s", "5m", "3h" or "12d".
-pub fn format_age(now_ms: i64, then_ms: i64) -> String {
-    let seconds = now_ms.saturating_sub(then_ms).max(0) / 1_000;
-    match seconds {
-        0..=4 => "now".to_owned(),
-        5..=59 => format!("{seconds}s"),
-        60..=3_599 => format!("{}m", seconds / 60),
-        3_600..=86_399 => format!("{}h", seconds / 3_600),
-        _ => format!("{}d", seconds / 86_400),
-    }
-}
-
-/// Human-readable size such as "512 B" or "3.4 KB".
-pub fn format_size(bytes: usize) -> String {
-    if bytes < 1_024 {
-        format!("{bytes} B")
-    } else if bytes < 1_024 * 1_024 {
-        format!("{:.1} KB", bytes as f64 / 1_024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1_024.0 * 1_024.0))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn age_uses_the_largest_whole_unit() {
-        let now = 1_000_000_000;
-
-        assert_eq!(format_age(now, now), "now");
-        assert_eq!(format_age(now, now - 42_000), "42s");
-        assert_eq!(format_age(now, now - 5 * 60_000), "5m");
-        assert_eq!(format_age(now, now - 3 * 3_600_000), "3h");
-        assert_eq!(format_age(now, now - 12 * 86_400_000), "12d");
+    fn env_with(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |name| names.contains(&name)
     }
 
     #[test]
-    fn age_from_the_future_is_now() {
-        assert_eq!(format_age(0, 60_000), "now");
+    fn vte_terminals_skip_the_graphics_query() {
+        assert!(!should_query_terminal(env_with(&["VTE_VERSION"])));
     }
 
     #[test]
-    fn size_picks_a_readable_unit() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(3_482), "3.4 KB");
-        assert_eq!(format_size(5 * 1_024 * 1_024), "5.0 MB");
+    fn graphics_terminals_are_queried_even_with_vte_variables() {
+        assert!(should_query_terminal(env_with(&[
+            "VTE_VERSION",
+            "KITTY_WINDOW_ID"
+        ])));
     }
 
     #[test]
-    fn preview_title_mentions_truncation() {
-        let entry = WireEntry {
-            id: String::new(),
-            preview: "x".repeat(1_024),
-            size_bytes: 4_096,
-            copied_at_ms: 0,
-        };
-
-        assert_eq!(preview_title(&entry), " preview (first 1.0 KB of 4.0 KB) ");
+    fn unknown_terminals_are_queried() {
+        assert!(should_query_terminal(env_with(&[])));
     }
 }

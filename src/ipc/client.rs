@@ -1,0 +1,114 @@
+//! Client side of the socket, used by the picker.
+
+use std::io::{self, BufReader};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use super::IpcError;
+use super::protocol::{
+    IO_TIMEOUT, MAX_RESPONSE_BYTES, Request, Response, WireEntry, read_message, write_message,
+};
+
+/// Sends one request to the daemon and waits for its answer.
+pub(crate) fn send_request(socket: &Path, request: &Request) -> Result<Response, IpcError> {
+    let io_error = |source| IpcError::Io {
+        path: socket.to_path_buf(),
+        source,
+    };
+
+    let mut stream =
+        UnixStream::connect(socket).map_err(|connect_error| match connect_error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                IpcError::DaemonNotRunning {
+                    socket: socket.to_path_buf(),
+                }
+            }
+            _ => io_error(connect_error),
+        })?;
+    stream
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(io_error)?;
+    stream
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(io_error)?;
+
+    write_message(&mut stream, request).map_err(io_error)?;
+
+    let answer = read_message(BufReader::new(&stream), MAX_RESPONSE_BYTES)
+        .map_err(IpcError::Protocol)?
+        .ok_or_else(|| {
+            IpcError::Protocol("daemon closed the connection without answering".into())
+        })?;
+    serde_json::from_str(answer.trim_end())
+        .map_err(|parse_error| IpcError::Protocol(parse_error.to_string()))
+}
+
+/// Asks the daemon for up to `limit` entries, newest first.
+pub(crate) fn list_entries(socket: &Path, limit: usize) -> Result<Vec<WireEntry>, IpcError> {
+    match send_request(socket, &Request::List { limit })? {
+        Response::Entries { entries } => Ok(entries),
+        Response::Error { message } => Err(IpcError::Daemon(message)),
+        unexpected => Err(IpcError::Protocol(format!(
+            "expected entries, got {unexpected:?}"
+        ))),
+    }
+}
+
+/// Asks the daemon to put the entry with `id` back on the clipboard.
+pub(crate) fn copy_entry(socket: &Path, id: &str) -> Result<(), IpcError> {
+    match send_request(socket, &Request::Copy { id: id.to_owned() })? {
+        Response::Copied => Ok(()),
+        Response::Error { message } => Err(IpcError::Daemon(message)),
+        unexpected => Err(IpcError::Protocol(format!(
+            "expected copied, got {unexpected:?}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::protocol::tests::wire;
+    use crate::ipc::server::tests::{FakeBackend, backend_with, socket_path, spawn_server};
+
+    #[test]
+    fn client_and_server_round_trip_over_socket() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        let backend = spawn_server(&socket, backend_with(&["first", "second"]));
+
+        let entries = list_entries(&socket, 10).unwrap();
+        copy_entry(&socket, "chosen-id").unwrap();
+
+        assert_eq!(entries, vec![wire("first", 0), wire("second", 1)]);
+        assert_eq!(*backend.copied.lock().unwrap(), vec!["chosen-id"]);
+    }
+
+    #[test]
+    fn daemon_error_reaches_client_as_error() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        spawn_server(
+            &socket,
+            FakeBackend {
+                fail_copies: true,
+                ..FakeBackend::default()
+            },
+        );
+
+        let copy_error = copy_entry(&socket, "x").unwrap_err();
+
+        assert!(
+            matches!(copy_error, IpcError::Daemon(message) if message == "clipboard unavailable")
+        );
+    }
+
+    #[test]
+    fn client_reports_daemon_not_running() {
+        let scratch = tempfile::tempdir().unwrap();
+
+        let list_error = list_entries(&socket_path(&scratch), 10).unwrap_err();
+
+        assert!(matches!(list_error, IpcError::DaemonNotRunning { .. }));
+    }
+}
