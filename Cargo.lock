@@ -228,6 +228,7 @@ dependencies = [
  "arboard",
  "blake3",
  "clipboard-master",
+ "image",
  "libc",
  "nucleo-matcher",
  "ratatui",

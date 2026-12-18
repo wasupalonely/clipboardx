@@ -50,6 +50,7 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 |---|---|---|
 | `history.max_entries` | 100 | 1 – 10000 |
 | `history.max_entry_size_kb` | 1024 | 1 – 10240 |
+| `history.max_image_size_kb` | 5120 | 1 – 51200 |
 | `daemon.watch_interval_ms` | 100 | 50 – 2000 |
 
 Values outside the allowed range are adjusted to the nearest limit with a warning.
@@ -61,6 +62,7 @@ A misspelled setting stops the daemon with an error pointing at the line.
 |---|---|
 | `~/.config/clipboardx/config.toml` | Settings |
 | `~/.local/share/clipboardx/history.db` | History (permissions `0600`) |
+| `~/.local/share/clipboardx/images/` | Copied images as PNG plus 256 px thumbnails (directory `0700`, files `0600`); removed with their entry |
 | `$XDG_RUNTIME_DIR/clipboardx/daemon.sock` | Daemon socket (permissions `0600`) |
 
 ## Privacy

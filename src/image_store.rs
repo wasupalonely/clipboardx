@@ -1,0 +1,415 @@
+//! Copied images on disk, kept apart from the database.
+//!
+//! Each image is stored twice, named after its pixel hash: `<id>.png` at full
+//! resolution and `<id>.thumb.png`, a precomputed thumbnail so previews never
+//! have to decode a full screenshot.
+//!
+//! Security: the directory is `0700` and files are `0600`, created with
+//! `O_NOFOLLOW` through a fresh temporary file, the same guarantees as the
+//! history database. Ids are validated before they become file names, so a
+//! tampered database row cannot point outside the directory.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use image::codecs::png::PngEncoder;
+use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops};
+
+use crate::history::ImageInfo;
+use crate::sqlite_store::{PRIVATE_FILE_MODE, StoreError, prepare_private_dir};
+
+/// Longest side of a thumbnail, in pixels.
+pub const THUMBNAIL_MAX_SIDE: u32 = 256;
+
+const FULL_SUFFIX: &str = ".png";
+const THUMBNAIL_SUFFIX: &str = ".thumb.png";
+const TEMPORARY_SUFFIX: &str = ".tmp";
+const IMAGE_ID_HEX_LEN: usize = 64;
+const RGBA_BYTES_PER_PIXEL: u64 = 4;
+
+/// An image ready to be stored: its metadata plus both encoded PNG files.
+#[derive(Debug, Clone)]
+pub struct EncodedImage {
+    pub info: ImageInfo,
+    pub png: Vec<u8>,
+    pub thumbnail_png: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum ImageError {
+    /// The pixel buffer does not match `width × height` RGBA pixels.
+    InvalidDimensions {
+        width: usize,
+        height: usize,
+        bytes: usize,
+    },
+    Encode(image::ImageError),
+}
+
+impl fmt::Display for ImageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDimensions {
+                width,
+                height,
+                bytes,
+            } => write!(
+                formatter,
+                "image of {width}×{height} pixels cannot hold {bytes} bytes of RGBA data"
+            ),
+            Self::Encode(source) => write!(formatter, "cannot encode image as PNG: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for ImageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidDimensions { .. } => None,
+            Self::Encode(source) => Some(source),
+        }
+    }
+}
+
+/// Encodes raw RGBA pixels (as read from the clipboard) into a PNG and its thumbnail.
+pub fn encode_image(
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+) -> Result<EncodedImage, ImageError> {
+    let byte_count = rgba.len();
+    let invalid = || ImageError::InvalidDimensions {
+        width,
+        height,
+        bytes: byte_count,
+    };
+    let pixel_width = u32::try_from(width).map_err(|_| invalid())?;
+    let pixel_height = u32::try_from(height).map_err(|_| invalid())?;
+    let expected_bytes = u64::from(pixel_width) * u64::from(pixel_height) * RGBA_BYTES_PER_PIXEL;
+    if pixel_width == 0 || pixel_height == 0 || expected_bytes != byte_count as u64 {
+        return Err(invalid());
+    }
+
+    let id = blake3::hash(&rgba).to_hex().to_string();
+    let pixels = RgbaImage::from_raw(pixel_width, pixel_height, rgba).ok_or_else(invalid)?;
+
+    let png = encode_png(&pixels)?;
+    let (thumb_width, thumb_height) = thumbnail_size(pixel_width, pixel_height);
+    let thumbnail_png = encode_png(&imageops::thumbnail(&pixels, thumb_width, thumb_height))?;
+
+    Ok(EncodedImage {
+        info: ImageInfo {
+            id,
+            width: pixel_width,
+            height: pixel_height,
+            png_bytes: png.len(),
+        },
+        png,
+        thumbnail_png,
+    })
+}
+
+fn encode_png(pixels: &RgbaImage) -> Result<Vec<u8>, ImageError> {
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(
+            pixels.as_raw(),
+            pixels.width(),
+            pixels.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(ImageError::Encode)?;
+    Ok(png)
+}
+
+/// Scales so the longest side is at most `THUMBNAIL_MAX_SIDE`, keeping the aspect ratio.
+fn thumbnail_size(width: u32, height: u32) -> (u32, u32) {
+    let longest_side = width.max(height);
+    if longest_side <= THUMBNAIL_MAX_SIDE {
+        return (width, height);
+    }
+    let scale = |side: u32| {
+        let scaled = u64::from(side) * u64::from(THUMBNAIL_MAX_SIDE) / u64::from(longest_side);
+        u32::try_from(scaled).unwrap_or(THUMBNAIL_MAX_SIDE).max(1)
+    };
+    (scale(width), scale(height))
+}
+
+/// The private directory holding image files.
+#[derive(Debug)]
+pub struct ImageStore {
+    dir: PathBuf,
+}
+
+impl ImageStore {
+    /// Opens (or creates) the image directory with private permissions.
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        prepare_private_dir(dir)?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Path of the full-resolution PNG for `image_id`.
+    pub fn full_path(&self, image_id: &str) -> io::Result<PathBuf> {
+        self.file_path(image_id, FULL_SUFFIX)
+    }
+
+    /// Path of the thumbnail PNG for `image_id`.
+    pub fn thumbnail_path(&self, image_id: &str) -> io::Result<PathBuf> {
+        self.file_path(image_id, THUMBNAIL_SUFFIX)
+    }
+
+    fn file_path(&self, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
+        if !is_valid_image_id(image_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid image id {image_id:?}"),
+            ));
+        }
+        Ok(self.dir.join(format!("{image_id}{suffix}")))
+    }
+
+    /// Writes both files of `image`. Writing an image that is already stored does nothing.
+    pub fn write(&self, image: &EncodedImage) -> io::Result<()> {
+        let full_path = self.full_path(&image.info.id)?;
+        if fs::symlink_metadata(&full_path).is_ok() {
+            return Ok(());
+        }
+        // The full file goes last: once it exists, the thumbnail is guaranteed to exist too.
+        write_private_file(&self.thumbnail_path(&image.info.id)?, &image.thumbnail_png)?;
+        write_private_file(&full_path, &image.png)
+    }
+
+    /// Deletes both files of `image_id`; files that are already gone are not an error.
+    pub fn remove(&self, image_id: &str) -> io::Result<()> {
+        remove_if_present(&self.thumbnail_path(image_id)?)?;
+        remove_if_present(&self.full_path(image_id)?)
+    }
+
+    /// Deletes every file whose image id is not in `referenced`, including leftovers
+    /// of interrupted writes. Returns how many files were removed.
+    pub fn remove_orphans(&self, referenced: &HashSet<&str>) -> io::Result<usize> {
+        let mut removed = 0;
+        for dir_entry in fs::read_dir(&self.dir)? {
+            let dir_entry = dir_entry?;
+            if dir_entry.file_type()?.is_dir() {
+                continue;
+            }
+            let file_name = dir_entry.file_name();
+            let file_name = file_name.to_string_lossy();
+            let image_id = file_name.split('.').next().unwrap_or_default();
+            if !referenced.contains(image_id) {
+                remove_if_present(&dir_entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn is_valid_image_id(image_id: &str) -> bool {
+    image_id.len() == IMAGE_ID_HEX_LEN
+        && image_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Writes through a fresh temporary file and renames it into place, so a crash never
+/// leaves a truncated file under the final name. `create_new` + `O_NOFOLLOW` refuse
+/// to write through a planted symlink, and `rename` replaces a link instead of following it.
+fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut temporary_name = path.as_os_str().to_owned();
+    temporary_name.push(TEMPORARY_SUFFIX);
+    let temporary_path = PathBuf::from(temporary_name);
+    remove_if_present(&temporary_path)?;
+
+    let write_result = create_private_file(&temporary_path)
+        .and_then(|mut file| file.write_all(contents).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&temporary_path, path));
+    if write_result.is_err() {
+        // Best effort: the original error matters more, and orphan cleanup at
+        // the next start removes anything left behind.
+        let _ = fs::remove_file(&temporary_path);
+    }
+    write_result
+}
+
+fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    // `mode` is filtered by the umask; force the exact permissions through the handle.
+    file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+    Ok(file)
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(remove_error) if remove_error.kind() != io::ErrorKind::NotFound => Err(remove_error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// A solid-color RGBA image of the given size.
+    pub(crate) fn test_image(width: usize, height: usize, shade: u8) -> EncodedImage {
+        let rgba = [shade, 0, 255 - shade, 255].repeat(width * height);
+        encode_image(width, height, rgba).unwrap()
+    }
+
+    fn open_store() -> (TempDir, ImageStore) {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(&scratch.path().join("clipboardx").join("images")).unwrap();
+        (scratch, store)
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn decoded_size(png: &[u8]) -> (u32, u32) {
+        let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap();
+        (decoded.width(), decoded.height())
+    }
+
+    #[test]
+    fn encode_rejects_buffer_that_does_not_match_dimensions() {
+        assert!(matches!(
+            encode_image(2, 2, vec![0; 15]),
+            Err(ImageError::InvalidDimensions { .. })
+        ));
+        assert!(encode_image(0, 0, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn identical_pixels_get_the_same_id() {
+        assert_eq!(test_image(3, 2, 9).info.id, test_image(3, 2, 9).info.id);
+        assert_ne!(test_image(3, 2, 9).info.id, test_image(3, 2, 10).info.id);
+        assert_eq!(test_image(3, 2, 9).info.id.len(), IMAGE_ID_HEX_LEN);
+    }
+
+    #[test]
+    fn write_stores_full_image_and_thumbnail_privately() {
+        let (_scratch, store) = open_store();
+        let image = test_image(600, 300, 40);
+
+        store.write(&image).unwrap();
+
+        let full_path = store.full_path(&image.info.id).unwrap();
+        let thumbnail_path = store.thumbnail_path(&image.info.id).unwrap();
+        assert_eq!(decoded_size(&fs::read(&full_path).unwrap()), (600, 300));
+        assert_eq!(fs::read(&full_path).unwrap().len(), image.info.png_bytes);
+        assert_eq!(
+            decoded_size(&fs::read(&thumbnail_path).unwrap()),
+            (256, 128)
+        );
+        assert_eq!(mode_of(&full_path), 0o600);
+        assert_eq!(mode_of(&thumbnail_path), 0o600);
+        assert_eq!(mode_of(&store.dir), 0o700);
+    }
+
+    #[test]
+    fn thumbnail_keeps_small_images_unscaled_and_tall_images_within_limit() {
+        assert_eq!(thumbnail_size(100, 50), (100, 50));
+        assert_eq!(thumbnail_size(300, 3000), (25, 256));
+        assert_eq!(thumbnail_size(10_000, 1), (256, 1));
+    }
+
+    #[test]
+    fn writing_an_existing_id_is_a_no_op() {
+        let (_scratch, store) = open_store();
+        let image = test_image(4, 4, 1);
+        store.write(&image).unwrap();
+        let full_path = store.full_path(&image.info.id).unwrap();
+        fs::write(&full_path, b"sentinel").unwrap();
+
+        store.write(&image).unwrap();
+
+        assert_eq!(fs::read(&full_path).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn symlinked_images_directory_is_refused() {
+        let scratch = tempfile::tempdir().unwrap();
+        let real_dir = scratch.path().join("elsewhere");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let images_dir = scratch.path().join("images");
+        std::os::unix::fs::symlink(&real_dir, &images_dir).unwrap();
+
+        let open_error = ImageStore::open(&images_dir).unwrap_err();
+
+        assert!(matches!(open_error, StoreError::SymlinkRefused { .. }));
+        assert_eq!(mode_of(&real_dir), 0o755);
+    }
+
+    #[test]
+    fn write_replaces_a_planted_symlink_without_touching_its_target() {
+        let (scratch, store) = open_store();
+        let image = test_image(2, 2, 7);
+        let victim = scratch.path().join("victim.txt");
+        fs::write(&victim, "do not touch").unwrap();
+        let thumbnail_path = store.thumbnail_path(&image.info.id).unwrap();
+        std::os::unix::fs::symlink(&victim, &thumbnail_path).unwrap();
+
+        store.write(&image).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
+        assert!(!fs::symlink_metadata(&thumbnail_path).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn remove_deletes_both_files_and_tolerates_missing_ones() {
+        let (_scratch, store) = open_store();
+        let image = test_image(2, 2, 3);
+        store.write(&image).unwrap();
+
+        store.remove(&image.info.id).unwrap();
+        store.remove(&image.info.id).unwrap();
+
+        assert!(!store.full_path(&image.info.id).unwrap().exists());
+        assert!(!store.thumbnail_path(&image.info.id).unwrap().exists());
+    }
+
+    #[test]
+    fn invalid_ids_never_become_paths() {
+        let (_scratch, store) = open_store();
+
+        assert!(store.full_path("../../etc/passwd").is_err());
+        assert!(store.remove(&"A".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn remove_orphans_deletes_unreferenced_files_and_keeps_referenced_ones() {
+        let (_scratch, store) = open_store();
+        let kept = test_image(2, 2, 1);
+        let orphan = test_image(2, 2, 2);
+        store.write(&kept).unwrap();
+        store.write(&orphan).unwrap();
+        let leftover = store.dir.join(format!("{}.png.tmp", orphan.info.id));
+        fs::write(&leftover, b"partial").unwrap();
+
+        let removed = store
+            .remove_orphans(&HashSet::from([kept.info.id.as_str()]))
+            .unwrap();
+
+        assert_eq!(removed, 3);
+        assert!(store.full_path(&kept.info.id).unwrap().exists());
+        assert!(store.thumbnail_path(&kept.info.id).unwrap().exists());
+        assert!(!store.full_path(&orphan.info.id).unwrap().exists());
+        assert!(!store.thumbnail_path(&orphan.info.id).unwrap().exists());
+        assert!(!leftover.exists());
+    }
+}

@@ -16,11 +16,15 @@ use arboard::Clipboard;
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
 
 use crate::config::{self, Config};
-use crate::history::{PushOutcome, preview};
-use crate::ipc::{DaemonBackend, SocketServer, WireEntry, entry_id, wire_entry};
+use crate::history::{EntryContent, PushOutcome, SizeLimits};
+use crate::image_store::{ImageStore, encode_image};
+use crate::ipc::{DaemonBackend, SocketServer, WireEntry, content_id, wire_entry};
 use crate::paths;
-use crate::recorder::Recorder;
-use crate::sqlite_store::SqliteStore;
+use crate::recorder::{Recorder, RecorderError};
+use crate::sqlite_store::{SqliteStore, StoreError};
+
+/// Image files live next to the database, in their own private directory.
+const IMAGES_DIR_NAME: &str = "images";
 
 const PREVIEW_MAX_CHARS: usize = 80;
 
@@ -42,49 +46,109 @@ struct ClipboardWatcher {
 }
 
 impl ClipboardWatcher {
-    fn report(&self, outcome: PushOutcome, content: &str, stored: usize) {
+    fn report(&self, outcome: PushOutcome, content: &EntryContent, stored: usize) {
         let label = match outcome {
             PushOutcome::Added => "new",
             PushOutcome::MovedToFront => "repeat",
             PushOutcome::Ignored => return,
             PushOutcome::TooLarge => {
-                eprintln!(
-                    "[ skip ] entry of {} KB exceeds history.max_entry_size_kb ({} KB)",
-                    content.len().div_ceil(1_024),
-                    self.config.max_entry_bytes / 1_024
-                );
+                self.report_too_large(content);
                 return;
             }
         };
         println!(
             "[{label:>6}] ({stored} stored) {}",
-            preview(content, PREVIEW_MAX_CHARS)
+            content.preview(PREVIEW_MAX_CHARS)
         );
+    }
+
+    fn report_too_large(&self, content: &EntryContent) {
+        match content {
+            EntryContent::Text(text) => eprintln!(
+                "[ skip ] entry of {} KB exceeds history.max_entry_size_kb ({} KB)",
+                text.len().div_ceil(1_024),
+                self.config.max_entry_bytes / 1_024
+            ),
+            EntryContent::Image(image) => eprintln!(
+                "[ skip ] {} of {} KB exceeds history.max_image_size_kb ({} KB)",
+                image.summary(),
+                image.png_bytes.div_ceil(1_024),
+                self.config.max_image_bytes / 1_024
+            ),
+        }
+    }
+
+    fn capture_text(&self, text: String) {
+        let content = EntryContent::Text(text.clone());
+        let mut recorder = lock_recorder(&self.recorder);
+        let recorded = recorder.record(text);
+        let stored = recorder.history().len();
+        drop(recorder);
+        self.finish_capture(recorded, &content, stored);
+    }
+
+    /// Reached when the clipboard holds no text; images are the other supported format.
+    fn capture_image(&mut self, text_error: arboard::Error) {
+        let image_data = match self.clipboard.get_image() {
+            Ok(image_data) => image_data,
+            Err(arboard::Error::ContentNotAvailable) => {
+                match text_error {
+                    arboard::Error::ContentNotAvailable => {
+                        eprintln!("[ skip ] clipboard holds neither text nor an image");
+                    }
+                    // Not an image either: the text read failed for a real reason.
+                    other => eprintln!("[ error] could not read clipboard: {other}"),
+                }
+                return;
+            }
+            Err(read_error) => {
+                eprintln!("[ error] could not read image from clipboard: {read_error}");
+                return;
+            }
+        };
+
+        // Encoding is the slow part, so it runs before taking the shared lock.
+        let encoded = match encode_image(
+            image_data.width,
+            image_data.height,
+            image_data.bytes.into_owned(),
+        ) {
+            Ok(encoded) => encoded,
+            Err(encode_error) => {
+                eprintln!("[ error] could not process copied image: {encode_error}");
+                return;
+            }
+        };
+
+        let mut recorder = lock_recorder(&self.recorder);
+        let recorded = recorder.record_image(&encoded);
+        let stored = recorder.history().len();
+        drop(recorder);
+        self.finish_capture(recorded, &EntryContent::Image(encoded.info), stored);
+    }
+
+    fn finish_capture(
+        &self,
+        recorded: Result<PushOutcome, RecorderError<StoreError>>,
+        content: &EntryContent,
+        stored: usize,
+    ) {
+        match recorded {
+            Ok(outcome) => self.report(outcome, content, stored),
+            // The value is still in memory for this session; only persistence failed.
+            Err(record_error) => eprintln!("[ error] {record_error}"),
+        }
     }
 }
 
 impl ClipboardHandler for ClipboardWatcher {
     fn on_clipboard_change(&mut self) -> CallbackResult {
         match self.clipboard.get_text() {
-            Ok(text) => {
-                let mut recorder = lock_recorder(&self.recorder);
-                let recorded = recorder.record(text.clone());
-                let stored = recorder.history().len();
-                drop(recorder);
-
-                match recorded {
-                    Ok(outcome) => self.report(outcome, &text, stored),
-                    // The value is still in memory for this session; only persistence failed.
-                    Err(store_error) => eprintln!("[ error] could not save entry: {store_error}"),
-                }
-            }
-            // Images and other non-text formats arrive here; they are supported in a later phase.
-            Err(arboard::Error::ContentNotAvailable) => {
-                eprintln!("[ skip ] clipboard holds non-text content");
-            }
-            Err(read_error) => {
-                eprintln!("[ error] could not read clipboard: {read_error}");
-            }
+            Ok(text) => self.capture_text(text),
+            // On X11, arboard reports an image-only clipboard either as ContentNotAvailable
+            // or as a generic "incorrect type received" error, so any text failure falls
+            // back to reading an image.
+            Err(text_error) => self.capture_image(text_error),
         }
         CallbackResult::Next
     }
@@ -121,15 +185,18 @@ impl DaemonBackend for HistoryBackend {
         let content = lock_recorder(&self.recorder)
             .history()
             .iter()
-            .find(|entry| entry_id(&entry.content) == id)
+            .find(|entry| content_id(&entry.content) == id)
             .map(|entry| entry.content.clone())
             .ok_or("no history entry with that id; it may have been removed")?;
+        let EntryContent::Text(text) = content else {
+            return Err("copying images back is not supported yet".into());
+        };
 
         // Setting the clipboard triggers the watcher, which moves this entry to the front.
         self.clipboard
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set_text(content)
+            .set_text(text)
             .map_err(|set_error| format!("cannot set clipboard: {set_error}"))
     }
 }
@@ -153,8 +220,14 @@ fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
 
     let store = SqliteStore::open(&db_path).map_err(|store_error| store_error.to_string())?;
-    let (recorder, removed) = Recorder::open(store, config.max_entries, config.max_entry_bytes)
-        .map_err(|store_error| store_error.to_string())?;
+    let images_dir = db_path.with_file_name(IMAGES_DIR_NAME);
+    let images = ImageStore::open(&images_dir).map_err(|store_error| store_error.to_string())?;
+    let limits = SizeLimits {
+        max_text_bytes: config.max_entry_bytes,
+        max_image_bytes: config.max_image_bytes,
+    };
+    let (recorder, removed) = Recorder::open(store, images, config.max_entries, limits)
+        .map_err(|recorder_error| recorder_error.to_string())?;
 
     println!(
         "clipboardx: history {} ({} entries restored)",
@@ -163,6 +236,17 @@ fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
     );
     if removed > 0 {
         eprintln!("[ warn ] removed {removed} old entries to respect history.max_entries");
+    }
+    // Crashes or failed deletions can leave image files no entry refers to.
+    match recorder.remove_orphan_images() {
+        Ok(0) => {}
+        Ok(orphans) => eprintln!("[ warn ] removed {orphans} unreferenced image files"),
+        Err(cleanup_error) => {
+            eprintln!(
+                "[ warn ] could not clean {}: {cleanup_error}",
+                images_dir.display()
+            );
+        }
     }
     Ok(recorder)
 }

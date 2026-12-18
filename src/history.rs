@@ -3,11 +3,99 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// An image copied to the clipboard. Only its metadata lives in memory and in the
+/// database; the pixels are stored on disk as PNG files named after `id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    /// Hex blake3 hash of the raw RGBA pixels.
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    /// Size of the full-resolution PNG file.
+    pub png_bytes: usize,
+}
+
+impl ImageInfo {
+    /// Human-readable summary such as `image 1920×1080`.
+    pub fn summary(&self) -> String {
+        format!("image {}×{}", self.width, self.height)
+    }
+}
+
+/// What a history entry holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryContent {
+    Text(String),
+    Image(ImageInfo),
+}
+
+impl EntryContent {
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Image(_) => None,
+        }
+    }
+
+    pub fn as_image(&self) -> Option<&ImageInfo> {
+        match self {
+            Self::Text(_) => None,
+            Self::Image(image) => Some(image),
+        }
+    }
+
+    /// Stable fingerprint used to deduplicate and to identify entries.
+    pub fn hash(&self) -> [u8; 32] {
+        match self {
+            Self::Text(text) => content_hash(text),
+            Self::Image(image) => image_content_hash(&image.id),
+        }
+    }
+
+    /// Whether both values are the same clipboard content (same text or same pixels).
+    fn is_same_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(left), Self::Text(right)) => left == right,
+            (Self::Image(left), Self::Image(right)) => left.id == right.id,
+            _ => false,
+        }
+    }
+
+    /// Single-line preview of at most `max_chars` characters.
+    pub fn preview(&self, max_chars: usize) -> String {
+        match self {
+            Self::Text(text) => preview(text, max_chars),
+            Self::Image(image) => preview(&image.summary(), max_chars),
+        }
+    }
+}
+
+impl From<String> for EntryContent {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for EntryContent {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
 /// A single captured clipboard value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardEntry {
-    pub content: String,
+    pub content: EntryContent,
     pub copied_at: SystemTime,
+}
+
+/// Largest entries the history accepts. Text and images have separate limits
+/// because screenshots are routinely much larger than copied text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeLimits {
+    pub max_text_bytes: usize,
+    /// Measured on the encoded PNG, which is what ends up on disk.
+    pub max_image_bytes: usize,
 }
 
 /// What happened when a new value was offered to the history.
@@ -28,32 +116,28 @@ pub enum PushOutcome {
 pub struct History {
     entries: VecDeque<ClipboardEntry>,
     capacity: usize,
-    max_entry_bytes: usize,
+    limits: SizeLimits,
 }
 
 impl History {
     /// Creates an empty history that keeps at most `capacity` entries,
-    /// each no larger than `max_entry_bytes`.
+    /// each within `limits`.
     ///
     /// # Panics
     /// Panics if `capacity` is zero, because a history that cannot hold anything is a bug.
-    pub fn new(capacity: usize, max_entry_bytes: usize) -> Self {
+    pub fn new(capacity: usize, limits: SizeLimits) -> Self {
         assert!(capacity > 0, "history capacity must be greater than zero");
         Self {
             entries: VecDeque::with_capacity(capacity),
             capacity,
-            max_entry_bytes,
+            limits,
         }
     }
 
     /// Rebuilds a history from previously saved entries (newest first),
     /// keeping only the first `capacity` of them.
-    pub fn restore(
-        newest_first: Vec<ClipboardEntry>,
-        capacity: usize,
-        max_entry_bytes: usize,
-    ) -> Self {
-        let mut history = Self::new(capacity, max_entry_bytes);
+    pub fn restore(newest_first: Vec<ClipboardEntry>, capacity: usize, limits: SizeLimits) -> Self {
+        let mut history = Self::new(capacity, limits);
         history
             .entries
             .extend(newest_first.into_iter().take(capacity));
@@ -69,18 +153,26 @@ impl History {
         self.entries.front()
     }
 
-    pub fn push(&mut self, content: String) -> PushOutcome {
-        if content.trim().is_empty() {
+    /// Whether `content` is bigger than the limit for its kind.
+    pub fn exceeds_size_limit(&self, content: &EntryContent) -> bool {
+        match content {
+            EntryContent::Text(text) => text.len() > self.limits.max_text_bytes,
+            EntryContent::Image(image) => image.png_bytes > self.limits.max_image_bytes,
+        }
+    }
+
+    pub fn push(&mut self, content: EntryContent) -> PushOutcome {
+        if content.as_text().is_some_and(|text| text.trim().is_empty()) {
             return PushOutcome::Ignored;
         }
-        if content.len() > self.max_entry_bytes {
+        if self.exceeds_size_limit(&content) {
             return PushOutcome::TooLarge;
         }
 
         let existing_position = self
             .entries
             .iter()
-            .position(|entry| entry.content == content);
+            .position(|entry| entry.content.is_same_value(&content));
 
         if let Some(position) = existing_position {
             // `remove` hands back ownership of the entry, so it can be re-inserted without cloning.
@@ -120,6 +212,14 @@ pub fn content_hash(content: &str) -> [u8; 32] {
     *blake3::hash(content.as_bytes()).as_bytes()
 }
 
+/// Fingerprint of an image entry, derived from its pixel hash `image_id`.
+///
+/// Uses blake3's key-derivation mode, a separate hash domain from `content_hash`,
+/// so no copied text can ever produce the same fingerprint as an image.
+pub fn image_content_hash(image_id: &str) -> [u8; 32] {
+    blake3::derive_key("clipboardx image entry v1", image_id.as_bytes())
+}
+
 /// Milliseconds since the Unix epoch; times before 1970 become 0.
 pub fn to_unix_millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
@@ -156,11 +256,85 @@ mod tests {
 
     const TEST_MAX_BYTES: usize = 1_024;
 
+    fn limits(max_bytes: usize) -> SizeLimits {
+        SizeLimits {
+            max_text_bytes: max_bytes,
+            max_image_bytes: max_bytes,
+        }
+    }
+
     fn saved_entry(content: &str) -> ClipboardEntry {
         ClipboardEntry {
-            content: content.to_owned(),
+            content: content.into(),
             copied_at: SystemTime::UNIX_EPOCH,
         }
+    }
+
+    fn image(id: &str, png_bytes: usize) -> EntryContent {
+        EntryContent::Image(ImageInfo {
+            id: id.to_owned(),
+            width: 1920,
+            height: 1080,
+            png_bytes,
+        })
+    }
+
+    #[test]
+    fn pushing_the_same_image_again_moves_it_to_front() {
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
+        history.push(image("aa", 10));
+        history.push("text".into());
+
+        assert_eq!(history.push(image("aa", 10)), PushOutcome::MovedToFront);
+
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.newest().unwrap().content, image("aa", 10));
+    }
+
+    #[test]
+    fn image_larger_than_max_image_bytes_is_too_large() {
+        let mut history = History::new(
+            10,
+            SizeLimits {
+                max_text_bytes: 1_000_000,
+                max_image_bytes: 100,
+            },
+        );
+
+        assert_eq!(history.push(image("aa", 101)), PushOutcome::TooLarge);
+        assert_eq!(history.push(image("bb", 100)), PushOutcome::Added);
+        assert_eq!(history.len(), 1);
+    }
+
+    #[test]
+    fn text_is_limited_by_max_text_bytes_not_max_image_bytes() {
+        let mut history = History::new(
+            10,
+            SizeLimits {
+                max_text_bytes: 4,
+                max_image_bytes: 1_000,
+            },
+        );
+
+        assert_eq!(history.push("12345".into()), PushOutcome::TooLarge);
+    }
+
+    #[test]
+    fn text_and_image_hashes_never_collide() {
+        let image_id = "ab".repeat(32);
+        let image_content = image(&image_id, 1);
+
+        assert_ne!(image_content.hash(), content_hash(&image_id));
+        assert_ne!(
+            image_content.hash(),
+            EntryContent::Text(image_id.clone()).hash()
+        );
+        assert_eq!(image_content.hash(), image(&image_id, 1).hash());
+    }
+
+    #[test]
+    fn image_preview_shows_its_dimensions() {
+        assert_eq!(image("aa", 1).preview(80), "image 1920×1080");
     }
 
     #[test]
@@ -168,7 +342,7 @@ mod tests {
         let history = History::restore(
             vec![saved_entry("new"), saved_entry("old")],
             10,
-            TEST_MAX_BYTES,
+            limits(TEST_MAX_BYTES),
         );
 
         assert_eq!(contents(&history), vec!["new", "old"]);
@@ -180,7 +354,7 @@ mod tests {
         let history = History::restore(
             vec![saved_entry("c"), saved_entry("b"), saved_entry("a")],
             2,
-            TEST_MAX_BYTES,
+            limits(TEST_MAX_BYTES),
         );
 
         assert_eq!(contents(&history), vec!["c", "b"]);
@@ -188,8 +362,11 @@ mod tests {
 
     #[test]
     fn restored_history_still_deduplicates() {
-        let mut history =
-            History::restore(vec![saved_entry("b"), saved_entry("a")], 10, TEST_MAX_BYTES);
+        let mut history = History::restore(
+            vec![saved_entry("b"), saved_entry("a")],
+            10,
+            limits(TEST_MAX_BYTES),
+        );
 
         assert_eq!(history.push("a".into()), PushOutcome::MovedToFront);
         assert_eq!(contents(&history), vec!["a", "b"]);
@@ -197,18 +374,18 @@ mod tests {
 
     #[test]
     fn newest_returns_most_recent_entry_or_none() {
-        let mut history = History::new(10, TEST_MAX_BYTES);
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
         assert!(history.newest().is_none());
 
         history.push("first".into());
         history.push("second".into());
 
-        assert_eq!(history.newest().unwrap().content, "second");
+        assert_eq!(history.newest().unwrap().content, "second".into());
     }
 
     #[test]
     fn push_rejects_values_larger_than_max_entry_size() {
-        let mut history = History::new(10, 4);
+        let mut history = History::new(10, limits(4));
 
         assert_eq!(history.push("12345".into()), PushOutcome::TooLarge);
 
@@ -217,7 +394,7 @@ mod tests {
 
     #[test]
     fn push_accepts_value_exactly_at_max_entry_size() {
-        let mut history = History::new(10, 4);
+        let mut history = History::new(10, limits(4));
 
         assert_eq!(history.push("1234".into()), PushOutcome::Added);
     }
@@ -225,18 +402,21 @@ mod tests {
     #[test]
     fn max_entry_size_is_measured_in_bytes_not_characters() {
         // "ññ" is 2 characters but 4 bytes in UTF-8.
-        let mut history = History::new(10, 3);
+        let mut history = History::new(10, limits(3));
 
         assert_eq!(history.push("ññ".into()), PushOutcome::TooLarge);
     }
 
     fn contents(history: &History) -> Vec<&str> {
-        history.iter().map(|entry| entry.content.as_str()).collect()
+        history
+            .iter()
+            .filter_map(|entry| entry.content.as_text())
+            .collect()
     }
 
     #[test]
     fn push_adds_new_value_as_most_recent() {
-        let mut history = History::new(10, TEST_MAX_BYTES);
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
 
         assert_eq!(history.push("first".into()), PushOutcome::Added);
         assert_eq!(history.push("second".into()), PushOutcome::Added);
@@ -247,7 +427,7 @@ mod tests {
 
     #[test]
     fn push_moves_duplicate_to_front_instead_of_storing_twice() {
-        let mut history = History::new(10, TEST_MAX_BYTES);
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
         history.push("a".into());
         history.push("b".into());
 
@@ -258,9 +438,9 @@ mod tests {
 
     #[test]
     fn push_ignores_empty_and_whitespace_only_values() {
-        let mut history = History::new(10, TEST_MAX_BYTES);
+        let mut history = History::new(10, limits(TEST_MAX_BYTES));
 
-        assert_eq!(history.push(String::new()), PushOutcome::Ignored);
+        assert_eq!(history.push(String::new().into()), PushOutcome::Ignored);
         assert_eq!(history.push("  \n\t ".into()), PushOutcome::Ignored);
 
         assert!(history.is_empty());
@@ -268,7 +448,7 @@ mod tests {
 
     #[test]
     fn push_evicts_oldest_entry_when_capacity_is_reached() {
-        let mut history = History::new(2, TEST_MAX_BYTES);
+        let mut history = History::new(2, limits(TEST_MAX_BYTES));
         history.push("old".into());
         history.push("middle".into());
 
@@ -280,7 +460,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "capacity")]
     fn new_rejects_zero_capacity() {
-        History::new(0, TEST_MAX_BYTES);
+        History::new(0, limits(TEST_MAX_BYTES));
     }
 
     #[test]

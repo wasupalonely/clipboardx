@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::content_kind::{ContentKind, classify};
-use crate::history::{ClipboardEntry, content_hash, to_unix_millis};
+use crate::history::{ClipboardEntry, EntryContent, content_hash, to_unix_millis};
 
 /// Requests are tiny (`{"type":"copy","id":"<64 hex>"}`); anything bigger is refused early.
 pub const MAX_REQUEST_BYTES: u64 = 64 * 1024;
@@ -64,22 +64,40 @@ pub struct WireEntry {
     pub kind: ContentKind,
 }
 
-/// Hex identifier of a clipboard value.
+/// Hex identifier of a copied text.
 pub fn entry_id(content: &str) -> String {
-    content_hash(content)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    to_hex(&content_hash(content))
+}
+
+/// Hex identifier of any history value; equals `entry_id` for text.
+pub fn content_id(content: &EntryContent) -> String {
+    to_hex(&content.hash())
+}
+
+fn to_hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Converts a history entry into its wire form.
 pub fn wire_entry(entry: &ClipboardEntry) -> WireEntry {
-    WireEntry {
-        id: entry_id(&entry.content),
-        preview: truncate_at_char_boundary(&entry.content, PREVIEW_BYTES).to_owned(),
-        size_bytes: entry.content.len(),
-        copied_at_ms: to_unix_millis(entry.copied_at),
-        kind: classify(&entry.content),
+    let copied_at_ms = to_unix_millis(entry.copied_at);
+    match &entry.content {
+        EntryContent::Text(text) => WireEntry {
+            id: entry_id(text),
+            preview: truncate_at_char_boundary(text, PREVIEW_BYTES).to_owned(),
+            size_bytes: text.len(),
+            copied_at_ms,
+            kind: classify(text),
+        },
+        // Images get a dedicated kind and preview over the socket in a later step;
+        // until then they travel as a textual summary.
+        EntryContent::Image(image) => WireEntry {
+            id: content_id(&entry.content),
+            preview: image.summary(),
+            size_bytes: image.png_bytes,
+            copied_at_ms,
+            kind: ContentKind::Text,
+        },
     }
 }
 
@@ -423,9 +441,43 @@ mod tests {
 
     fn history_entry(content: &str) -> ClipboardEntry {
         ClipboardEntry {
-            content: content.to_owned(),
+            content: content.into(),
             copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
         }
+    }
+
+    #[test]
+    fn wire_entry_summarizes_image_entries() {
+        let image = crate::history::ImageInfo {
+            id: "ab".repeat(32),
+            width: 1920,
+            height: 1080,
+            png_bytes: 123_456,
+        };
+        let content = EntryContent::Image(image.clone());
+        let entry = ClipboardEntry {
+            content: content.clone(),
+            copied_at: std::time::UNIX_EPOCH + Duration::from_millis(42),
+        };
+
+        let wired = wire_entry(&entry);
+
+        assert_eq!(
+            wired,
+            WireEntry {
+                id: content_id(&content),
+                preview: "image 1920×1080".into(),
+                size_bytes: 123_456,
+                copied_at_ms: 42,
+                kind: ContentKind::Text,
+            }
+        );
+        assert_ne!(wired.id, entry_id(&image.id));
+    }
+
+    #[test]
+    fn content_id_of_text_matches_entry_id() {
+        assert_eq!(content_id(&"hello".into()), entry_id("hello"));
     }
 
     #[test]
