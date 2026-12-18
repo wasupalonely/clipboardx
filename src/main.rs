@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use clipboardx::daemon;
+use clipboardx::{daemon, picker};
 
 const USAGE: &str = "\
 Usage: clipboardx [COMMAND]
@@ -16,10 +16,7 @@ fn main() -> ExitCode {
     let command = std::env::args().nth(1);
 
     match command.as_deref() {
-        None | Some("pick") => {
-            eprintln!("the picker is not available yet");
-            ExitCode::FAILURE
-        }
+        None | Some("pick") => picker::run(),
         Some("daemon") => daemon::run(),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");

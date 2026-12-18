@@ -1,0 +1,332 @@
+//! Picker logic without any terminal code: query, fuzzy filtering, selection and keys.
+//! Keeping it pure makes every behavior testable without drawing a screen.
+
+use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::ipc::WireEntry;
+
+/// What the picker should do after a key press.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickerAction {
+    Continue,
+    Quit,
+    /// Copy the entry with this id and exit.
+    Choose(String),
+}
+
+pub struct PickerState {
+    entries: Vec<WireEntry>,
+    query: String,
+    /// Indices into `entries`, best match first.
+    matches: Vec<usize>,
+    selected: usize,
+    matcher: Matcher,
+}
+
+impl PickerState {
+    /// `entries` must be newest first; with an empty query that order is kept.
+    pub fn new(entries: Vec<WireEntry>) -> Self {
+        let mut state = Self {
+            entries,
+            query: String::new(),
+            matches: Vec::new(),
+            selected: 0,
+            matcher: Matcher::new(Config::DEFAULT),
+        };
+        state.refilter();
+        state
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Entries that match the current query, best match first.
+    pub fn visible(&self) -> impl Iterator<Item = &WireEntry> {
+        self.matches.iter().map(|&index| &self.entries[index])
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.matches.len()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Position of the highlighted entry within `visible()`.
+    pub fn selected_index(&self) -> Option<usize> {
+        (!self.matches.is_empty()).then_some(self.selected)
+    }
+
+    pub fn selected_entry(&self) -> Option<&WireEntry> {
+        let entry_index = *self.matches.get(self.selected)?;
+        self.entries.get(entry_index)
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        match key.code {
+            KeyCode::Esc => return PickerAction::Quit,
+            KeyCode::Char('c') if ctrl => return PickerAction::Quit,
+            KeyCode::Enter => {
+                return match self.selected_entry() {
+                    Some(entry) => PickerAction::Choose(entry.id.clone()),
+                    None => PickerAction::Continue,
+                };
+            }
+            KeyCode::Up => self.move_selection_up(),
+            KeyCode::Char('p') if ctrl => self.move_selection_up(),
+            KeyCode::Down => self.move_selection_down(),
+            KeyCode::Char('n') if ctrl => self.move_selection_down(),
+            KeyCode::Char('u') if ctrl => self.set_query(String::new()),
+            KeyCode::Backspace => {
+                let mut shorter = self.query.clone();
+                shorter.pop();
+                self.set_query(shorter);
+            }
+            KeyCode::Char(letter) if !ctrl => {
+                let longer = format!("{}{letter}", self.query);
+                self.set_query(longer);
+            }
+            _ => {}
+        }
+        PickerAction::Continue
+    }
+
+    fn move_selection_up(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
+
+    fn move_selection_down(&mut self) {
+        let last = self.matches.len().saturating_sub(1);
+        self.selected = (self.selected + 1).min(last);
+    }
+
+    fn set_query(&mut self, query: String) {
+        if query != self.query {
+            self.query = query;
+            self.refilter();
+        }
+    }
+
+    /// Recomputes `matches` for the current query and puts the selection on the best match.
+    fn refilter(&mut self) {
+        self.selected = 0;
+
+        if self.query.is_empty() {
+            self.matches = (0..self.entries.len()).collect();
+            return;
+        }
+
+        // Smart case: an all-lowercase query ignores case, any uppercase letter makes it exact.
+        let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
+        let mut char_buffer = Vec::new();
+        let mut scored: Vec<(u32, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| {
+                let haystack = Utf32Str::new(&entry.preview, &mut char_buffer);
+                pattern
+                    .score(haystack, &mut self.matcher)
+                    .map(|score| (score, index))
+            })
+            .collect();
+
+        // Best score first; equal scores keep recency order (lower index = newer).
+        scored.sort_by(|(score_a, index_a), (score_b, index_b)| {
+            score_b.cmp(score_a).then(index_a.cmp(index_b))
+        });
+        self.matches = scored.into_iter().map(|(_, index)| index).collect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::entry_id;
+
+    fn entry(content: &str) -> WireEntry {
+        WireEntry {
+            id: entry_id(content),
+            preview: content.to_owned(),
+            size_bytes: content.len(),
+            copied_at_ms: 0,
+        }
+    }
+
+    fn picker(newest_first: &[&str]) -> PickerState {
+        PickerState::new(newest_first.iter().map(|content| entry(content)).collect())
+    }
+
+    fn visible(state: &PickerState) -> Vec<&str> {
+        state
+            .visible()
+            .map(|entry| entry.preview.as_str())
+            .collect()
+    }
+
+    fn press(state: &mut PickerState, code: KeyCode) -> PickerAction {
+        state.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn press_ctrl(state: &mut PickerState, letter: char) -> PickerAction {
+        state.handle_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL))
+    }
+
+    fn type_text(state: &mut PickerState, text: &str) {
+        for letter in text.chars() {
+            press(state, KeyCode::Char(letter));
+        }
+    }
+
+    #[test]
+    fn empty_query_shows_everything_newest_first_with_top_selected() {
+        let state = picker(&["newest", "middle", "oldest"]);
+
+        assert_eq!(visible(&state), vec!["newest", "middle", "oldest"]);
+        assert_eq!(state.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn fuzzy_query_finds_abbreviated_match() {
+        let mut state = picker(&["git status", "json format", "hello world"]);
+
+        type_text(&mut state, "jsnfmt");
+
+        assert_eq!(visible(&state), vec!["json format"]);
+        assert_eq!(state.query(), "jsnfmt");
+    }
+
+    #[test]
+    fn contiguous_match_ranks_above_scattered_one() {
+        let mut state = picker(&["c-o-n-f-i-g spread out", "config"]);
+
+        type_text(&mut state, "config");
+
+        assert_eq!(visible(&state), vec!["config", "c-o-n-f-i-g spread out"]);
+    }
+
+    #[test]
+    fn equally_good_matches_keep_newest_first() {
+        let mut state = picker(&["newer config note", "older config note"]);
+
+        type_text(&mut state, "config");
+
+        assert_eq!(
+            visible(&state),
+            vec!["newer config note", "older config note"]
+        );
+    }
+
+    #[test]
+    fn lowercase_query_ignores_case_but_uppercase_is_exact() {
+        let mut state = picker(&["README", "readme"]);
+
+        type_text(&mut state, "readme");
+        assert_eq!(state.match_count(), 2);
+
+        press_ctrl(&mut state, 'u');
+        type_text(&mut state, "READ");
+        assert_eq!(visible(&state), vec!["README"]);
+    }
+
+    #[test]
+    fn backspace_widens_results_again() {
+        let mut state = picker(&["abc", "xyz"]);
+        type_text(&mut state, "abq");
+        assert_eq!(state.match_count(), 0);
+
+        press(&mut state, KeyCode::Backspace);
+
+        assert_eq!(visible(&state), vec!["abc"]);
+    }
+
+    #[test]
+    fn ctrl_u_clears_query() {
+        let mut state = picker(&["abc", "xyz"]);
+        type_text(&mut state, "abc");
+
+        press_ctrl(&mut state, 'u');
+
+        assert_eq!(state.query(), "");
+        assert_eq!(state.match_count(), 2);
+    }
+
+    #[test]
+    fn arrows_and_ctrl_keys_move_selection_within_bounds() {
+        let mut state = picker(&["a", "b", "c"]);
+
+        press(&mut state, KeyCode::Up);
+        assert_eq!(state.selected_index(), Some(0));
+
+        press(&mut state, KeyCode::Down);
+        press_ctrl(&mut state, 'n');
+        assert_eq!(state.selected_index(), Some(2));
+
+        press(&mut state, KeyCode::Down);
+        assert_eq!(state.selected_index(), Some(2));
+
+        press_ctrl(&mut state, 'p');
+        assert_eq!(state.selected_entry().unwrap().preview, "b");
+    }
+
+    #[test]
+    fn changing_query_moves_selection_back_to_best_match() {
+        let mut state = picker(&["apple", "apricot", "banana"]);
+        press(&mut state, KeyCode::Down);
+        press(&mut state, KeyCode::Down);
+
+        type_text(&mut state, "ap");
+
+        assert_eq!(state.selected_index(), Some(0));
+    }
+
+    #[test]
+    fn enter_chooses_selected_entry_id() {
+        let mut state = picker(&["first", "second"]);
+        press(&mut state, KeyCode::Down);
+
+        let action = press(&mut state, KeyCode::Enter);
+
+        assert_eq!(action, PickerAction::Choose(entry_id("second")));
+    }
+
+    #[test]
+    fn enter_with_no_matches_does_nothing() {
+        let mut state = picker(&["abc"]);
+        type_text(&mut state, "zzz");
+
+        assert_eq!(state.selected_entry(), None);
+        assert_eq!(press(&mut state, KeyCode::Enter), PickerAction::Continue);
+    }
+
+    #[test]
+    fn escape_and_ctrl_c_quit() {
+        let mut state = picker(&["abc"]);
+
+        assert_eq!(press(&mut state, KeyCode::Esc), PickerAction::Quit);
+        assert_eq!(press_ctrl(&mut state, 'c'), PickerAction::Quit);
+    }
+
+    #[test]
+    fn ctrl_letters_are_not_typed_into_query() {
+        let mut state = picker(&["abc"]);
+
+        press_ctrl(&mut state, 'n');
+
+        assert_eq!(state.query(), "");
+    }
+
+    #[test]
+    fn empty_history_has_no_selection() {
+        let state = picker(&[]);
+
+        assert_eq!(state.selected_index(), None);
+        assert_eq!(state.total_count(), 0);
+    }
+}
