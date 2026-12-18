@@ -10,17 +10,67 @@ A fast, private clipboard history for Linux (X11), written in Rust.
   and expire after 30 seconds.
 - History survives restarts, stored in a database only your user can read.
 
-## Usage
+## Install
+
+Requirements:
+- Linux on x86_64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12 or later).
+- An **X11 session**. Under Wayland the shortcut and paste do not work; on GNOME, pick
+  "Ubuntu on Xorg" (or "GNOME on Xorg") on the login screen.
+- A Secret Service provider for the encryption key, such as GNOME Keyring (already
+  running on GNOME) or KeePassXC with its Secret Service integration turned on.
+
+Download the files from the project's releases page and use **one** of the two ways.
+
+**Debian or Ubuntu (.deb):**
+
+```sh
+sudo apt install ./clipboardx_<version>_amd64.deb
+```
+
+The daemon starts at your next login. To start it now:
+`systemctl --user start clipboardx`. After an upgrade, restart it with
+`systemctl --user restart clipboardx`. To remove it:
+`systemctl --user stop clipboardx && sudo apt remove clipboardx`.
+
+**Any distribution, without root (tarball):**
+
+```sh
+tar -xzf clipboardx-<version>-x86_64-linux.tar.gz
+cd clipboardx-<version>-x86_64-linux
+./install.sh
+```
+
+This puts the binary in `~/.local/bin` and starts the daemon now and at every login
+(systemd user service). Run `./install.sh` again from a newer tarball to upgrade, and
+`./install.sh --uninstall` to remove it.
+
+Starting at login relies on your desktop activating systemd's
+`graphical-session.target`, as GNOME and KDE Plasma do. With a bare window manager
+(started with `startx`, for example), run `clipboardx daemon &` from your session's
+startup file instead.
+
+Either way, removing clipboardx keeps your history and settings in
+`~/.local/share/clipboardx` and `~/.config/clipboardx`; delete those folders to erase them.
+
+Once installed, press `Super+Shift+V` to open the picker.
+
+### Build from source
 
 ```sh
 cargo build --release
+bash scripts/package.sh   # optional: writes the tarball and the .deb to dist/
+```
 
-# 1. Start the daemon (keep it running; it records what you copy)
-./target/release/clipboardx daemon
+## Usage
+
+```sh
+# 1. Start the daemon (keep it running; it records what you copy). Installed
+#    copies run it for you as a systemd user service.
+clipboardx daemon
 
 # 2. Open the picker: in a small window, or inside the current terminal
-./target/release/clipboardx gui
-./target/release/clipboardx
+clipboardx gui
+clipboardx
 ```
 
 The window (`clipboardx gui`) opens centered on the monitor under the mouse pointer,
@@ -86,7 +136,9 @@ the image itself, ready to paste into any program that accepts pictures.
 
 ### Start the daemon automatically (systemd)
 
-Save this as `~/.config/systemd/user/clipboardx.service`, with the path to your binary:
+The .deb and `install.sh` set this up for you. When running a binary you built
+yourself, save this as `~/.config/systemd/user/clipboardx.service`, with the path to your
+binary:
 
 ```ini
 [Unit]
