@@ -47,6 +47,11 @@ pub enum ImageError {
         height: usize,
         bytes: usize,
     },
+    /// The raw image is too big to process safely, whatever its PNG size would be.
+    TooLargeToProcess {
+        width: usize,
+        height: usize,
+    },
     Encode(image::ImageError),
 }
 
@@ -61,6 +66,9 @@ impl fmt::Display for ImageError {
                 formatter,
                 "image of {width}×{height} pixels cannot hold {bytes} bytes of RGBA data"
             ),
+            Self::TooLargeToProcess { width, height } => {
+                write!(formatter, "image {width}×{height} is too large to process")
+            }
             Self::Encode(source) => write!(formatter, "cannot encode image as PNG: {source}"),
         }
     }
@@ -69,13 +77,16 @@ impl fmt::Display for ImageError {
 impl std::error::Error for ImageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::InvalidDimensions { .. } => None,
+            Self::InvalidDimensions { .. } | Self::TooLargeToProcess { .. } => None,
             Self::Encode(source) => Some(source),
         }
     }
 }
 
 /// Encodes raw RGBA pixels (as read from the clipboard) into a PNG and its thumbnail.
+/// 256 MB of raw RGBA: an 8K screenshot (7680×4320) is about 133 MB.
+const MAX_RAW_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
+
 pub fn encode_image(
     width: usize,
     height: usize,
@@ -87,9 +98,15 @@ pub fn encode_image(
         height,
         bytes: byte_count,
     };
+    // Checked before touching the pixels: encoding a giant screenshot would hold the
+    // raw buffer, the PNG and the thumbnail in memory before the PNG size limit applies.
+    let expected_bytes = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(RGBA_BYTES_PER_PIXEL))
+        .filter(|&raw_bytes| raw_bytes <= MAX_RAW_IMAGE_BYTES)
+        .ok_or(ImageError::TooLargeToProcess { width, height })?;
     let pixel_width = u32::try_from(width).map_err(|_| invalid())?;
     let pixel_height = u32::try_from(height).map_err(|_| invalid())?;
-    let expected_bytes = u64::from(pixel_width) * u64::from(pixel_height) * RGBA_BYTES_PER_PIXEL;
     if pixel_width == 0 || pixel_height == 0 || expected_bytes != byte_count as u64 {
         return Err(invalid());
     }
@@ -203,7 +220,10 @@ impl ImageStore {
             let file_name = dir_entry.file_name();
             let file_name = file_name.to_string_lossy();
             let image_id = file_name.split('.').next().unwrap_or_default();
-            if !referenced.contains(image_id) {
+            // Only finished `.png` / `.thumb.png` files are kept; a leftover `.tmp` from an
+            // interrupted write is garbage even when its image is referenced.
+            let is_finished_file = file_name.ends_with(".png");
+            if !is_finished_file || !referenced.contains(image_id) {
                 remove_if_present(&dir_entry.path())?;
                 removed += 1;
             }
@@ -389,6 +409,40 @@ pub(crate) mod tests {
 
         assert!(store.full_path("../../etc/passwd").is_err());
         assert!(store.remove(&"A".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn huge_image_is_refused_before_any_processing() {
+        // 20000×20000 RGBA would need 1.6 GB; the buffer is never even inspected.
+        let refused = encode_image(20_000, 20_000, Vec::new());
+
+        assert!(matches!(refused, Err(ImageError::TooLargeToProcess { .. })));
+    }
+
+    #[test]
+    fn dimensions_whose_size_overflows_are_refused_without_panicking() {
+        let refused = encode_image(u32::MAX as usize, u32::MAX as usize, Vec::new());
+
+        assert!(matches!(refused, Err(ImageError::TooLargeToProcess { .. })));
+    }
+
+    #[test]
+    fn leftover_temp_file_of_a_referenced_image_is_removed() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(&scratch.path().join("images")).unwrap();
+        let encoded = encode_image(2, 2, vec![7; 16]).unwrap();
+        store.write(&encoded).unwrap();
+        let leftover = store
+            .full_path(&encoded.info.id)
+            .unwrap()
+            .with_extension("png.tmp");
+        fs::write(&leftover, "partial").unwrap();
+        let referenced: HashSet<&str> = [encoded.info.id.as_str()].into_iter().collect();
+
+        store.remove_orphans(&referenced).unwrap();
+
+        assert!(!leftover.exists());
+        assert!(store.full_path(&encoded.info.id).unwrap().exists());
     }
 
     #[test]

@@ -89,7 +89,13 @@ impl<S: HistoryStore> Recorder<S> {
             store,
             images,
         };
-        recorder.delete_image_files(&trimmed.image_ids)?;
+        // The rows are already gone; leftover files are removed by the orphan cleanup on a
+        // later start, so a failed delete must not keep the daemon from starting now.
+        if let Err(cleanup_error) = recorder.delete_image_files(&trimmed.image_ids) {
+            eprintln!(
+                "[ warn ] {cleanup_error}; leftover image files will be removed on next start"
+            );
+        }
         Ok((recorder, trimmed.removed))
     }
 
