@@ -334,3 +334,7 @@ The history is readable only by your user and encrypted at rest (see
 are never stored (see [Secrets](#secrets)), but a password without a recognizable shape
 copied from a program that does not set the password manager hint is recorded like any
 other text.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

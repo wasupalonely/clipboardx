@@ -35,6 +35,7 @@ build_tarball() {
     install -m 755 "$binary" "$staging/$name/clipboardx"
     install -m 755 "$repo_root/scripts/install.sh" "$staging/$name/install.sh"
     install -m 644 "$repo_root/README.md" "$staging/$name/README.md"
+    install -m 644 "$repo_root/LICENSE" "$staging/$name/LICENSE"
     # Fixed owner and order, so the archive does not leak the builder's user name.
     tar --owner=0 --group=0 --numeric-owner --sort=name \
         -czf "$dist_dir/$name.tar.gz" -C "$staging" "$name"
@@ -59,6 +60,18 @@ build_deb() {
 
     install -D -m 755 "$binary" "$root/usr/bin/clipboardx"
     install -D -m 644 "$repo_root/README.md" "$root/usr/share/doc/clipboardx/README.md"
+    # Debian's machine-readable copyright format, with the license text inline.
+    {
+        echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
+        echo "Upstream-Name: clipboardx"
+        echo ""
+        echo "Files: *"
+        echo "Copyright: $(sed -n 's/^Copyright (c) //p' "$repo_root/LICENSE")"
+        echo "License: MIT"
+        sed -n '/^Permission is hereby granted/,$p' "$repo_root/LICENSE" \
+            | sed 's/^$/./; s/^/ /'
+    } > "$root/usr/share/doc/clipboardx/copyright"
+    chmod 644 "$root/usr/share/doc/clipboardx/copyright"
     install -d "$root/usr/lib/systemd/user" "$root/DEBIAN"
     cat > "$root/usr/lib/systemd/user/clipboardx.service" <<'EOF'
 [Unit]

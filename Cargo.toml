@@ -2,6 +2,8 @@
 name = "clipboardx"
 version = "0.1.0"
 edition = "2024"
+description = "Clipboard history for Linux (X11) with a fuzzy picker"
+license = "MIT"
 
 [dependencies]
 arboard = "3"

@@ -28,6 +28,7 @@ if [[ -f "$tarball" ]]; then
     listing="$(tar -tzf "$tarball" | sort)"
     expected="$(printf '%s\n' \
         "clipboardx-$version-x86_64-linux/" \
+        "clipboardx-$version-x86_64-linux/LICENSE" \
         "clipboardx-$version-x86_64-linux/README.md" \
         "clipboardx-$version-x86_64-linux/clipboardx" \
         "clipboardx-$version-x86_64-linux/install.sh" | sort)"
@@ -60,7 +61,8 @@ if [[ -f "$deb" ]]; then
     for expected in \
         "-rwxr-xr-x ./usr/bin/clipboardx" \
         "-rw-r--r-- ./usr/lib/systemd/user/clipboardx.service" \
-        "-rw-r--r-- ./usr/share/doc/clipboardx/README.md"; do
+        "-rw-r--r-- ./usr/share/doc/clipboardx/README.md" \
+        "-rw-r--r-- ./usr/share/doc/clipboardx/copyright"; do
         grep -qxF -- "$expected" <<< "$contents" || fail "deb lacks '$expected':
 $contents"
     done
