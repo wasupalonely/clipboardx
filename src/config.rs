@@ -19,6 +19,7 @@ use crate::appearance::{Appearance, Palette, Theme, parse_color};
 use crate::keys::{
     InvalidSetting, KeyBinding, PickerCommand, PickerKeys, check_global_binding, parse_binding,
 };
+use crate::privacy::CapturePolicy;
 
 /// Commented config written on first run; also the source of truth for defaults.
 pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
@@ -49,6 +50,8 @@ pub(crate) struct Config {
     pub open_picker: Option<KeyBinding>,
     /// The look of the picker window.
     pub appearance: Appearance,
+    /// What the daemon keeps out of the history.
+    pub privacy: CapturePolicy,
     pub max_entries: usize,
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
@@ -252,6 +255,9 @@ struct RawHistory {
     max_entries: u64,
     max_entry_size_kb: u64,
     max_image_size_kb: u64,
+    ignore_apps: Vec<String>,
+    ignore_patterns: Vec<String>,
+    store_images: bool,
 }
 
 impl Default for RawHistory {
@@ -260,6 +266,9 @@ impl Default for RawHistory {
             max_entries: DEFAULT_MAX_ENTRIES,
             max_entry_size_kb: DEFAULT_MAX_ENTRY_SIZE_KB,
             max_image_size_kb: DEFAULT_MAX_IMAGE_SIZE_KB,
+            ignore_apps: Vec::new(),
+            ignore_patterns: Vec::new(),
+            store_images: true,
         }
     }
 }
@@ -389,6 +398,12 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
     let mut warnings = Vec::new();
     let open_picker = raw.keys.open_picker().map_err(ParseError::Invalid)?;
     let picker_keys = raw.keys.picker_keys().map_err(ParseError::Invalid)?;
+    let privacy = CapturePolicy::new(
+        &raw.history.ignore_apps,
+        &raw.history.ignore_patterns,
+        raw.history.store_images,
+    )
+    .map_err(ParseError::Invalid)?;
     let appearance = raw
         .appearance
         .resolve(&mut warnings)
@@ -430,6 +445,7 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
         picker_keys,
         open_picker,
         appearance,
+        privacy,
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
         max_image_bytes: to_usize(max_image_size_kb * 1_024),
@@ -536,6 +552,7 @@ mod tests {
             picker_keys: PickerKeys::default(),
             open_picker: parse_binding("Super+Shift+V").ok(),
             appearance: default_appearance(),
+            privacy: CapturePolicy::default(),
             max_entries: 100,
             max_entry_bytes: 1_024 * 1_024,
             max_image_bytes: 5_120 * 1_024,
@@ -620,6 +637,7 @@ mod tests {
                 picker_keys: PickerKeys::default(),
                 open_picker: parse_binding("Super+Shift+V").ok(),
                 appearance: default_appearance(),
+                privacy: CapturePolicy::default(),
                 max_entries: 500,
                 max_entry_bytes: 64 * 1_024,
                 max_image_bytes: 5_120 * 1_024,
@@ -821,6 +839,41 @@ mod tests {
                 .to_string()
                 .contains("unknown field `foreground`"),
             "{unknown_color}"
+        );
+    }
+
+    #[test]
+    fn privacy_settings_default_to_recording_everything() {
+        let privacy = parse("").unwrap().config.privacy;
+
+        assert_eq!(privacy, CapturePolicy::default());
+        assert!(privacy.store_images);
+        assert!(!privacy.watches_apps());
+    }
+
+    #[test]
+    fn privacy_settings_are_read_from_history() {
+        let privacy = parse(
+            "[history]\nignore_apps = [\"KeePassXC\"]\nignore_patterns = ['^\\d{16}$']\nstore_images = false\n",
+        )
+        .unwrap()
+        .config
+        .privacy;
+
+        assert!(!privacy.store_images);
+        assert!(privacy.app_skip_reason(b"keepassxc\0KeePassXC\0").is_some());
+        assert!(privacy.text_skip_reason("4111111111111111").is_some());
+    }
+
+    #[test]
+    fn invalid_ignore_pattern_names_the_setting() {
+        let error = parse("[history]\nignore_patterns = [\"[a-\"]\n").unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .starts_with("history.ignore_patterns: invalid pattern `[a-`: "),
+            "{error}"
         );
     }
 

@@ -10,6 +10,7 @@
 
 mod backend;
 mod expiry;
+mod focus;
 mod hotkey;
 mod password_hint;
 mod paste;
@@ -23,6 +24,7 @@ use arboard::Clipboard;
 use clipboard_master::Master;
 
 use self::backend::HistoryBackend;
+use self::focus::FocusProbe;
 use self::password_hint::PasswordHintProbe;
 use self::watcher::ClipboardWatcher;
 use crate::config::{self, Config};
@@ -123,6 +125,23 @@ fn connect_hint_probe() -> Option<PasswordHintProbe> {
     }
 }
 
+/// Needed only to tell which app a copy came from, for `history.ignore_apps`.
+fn connect_focus_probe(config: &Config) -> Option<FocusProbe> {
+    if !config.privacy.watches_apps() {
+        return None;
+    }
+    match FocusProbe::connect() {
+        Ok(probe) => Some(probe),
+        Err(connect_error) => {
+            eprintln!(
+                "[ warn ] cannot see the focused window ({connect_error}); \
+                 history.ignore_apps does not apply"
+            );
+            None
+        }
+    }
+}
+
 fn bind_socket() -> Result<SocketServer, String> {
     let socket = paths::daemon_socket()
         .ok_or("cannot locate runtime directory: XDG_RUNTIME_DIR is not set")?;
@@ -155,6 +174,8 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     let watcher = ClipboardWatcher {
         clipboard: open_clipboard("watching")?,
         recorder,
+        focus_probe: connect_focus_probe(&config),
+        focus_failure_reported: false,
         config,
         hint_probe: connect_hint_probe(),
         hint_failure_reported: false,

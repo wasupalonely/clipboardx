@@ -17,6 +17,8 @@ libc = "0.2.191"
 nucleo-matcher = "0.3.1"
 ratatui = "0.30.2"
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+# Patterns for history.ignore_patterns; already in Cargo.lock through another dependency.
+regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

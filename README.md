@@ -123,6 +123,24 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 Values outside the allowed range are adjusted to the nearest limit with a warning.
 A misspelled setting stops the daemon with an error pointing at the line.
 
+### Privacy
+
+Three `[history]` settings keep things out of the history:
+
+```toml
+[history]
+ignore_apps = ["keepassxc"]         # WM_CLASS of the focused window when copying
+ignore_patterns = ['^\d{16}$']      # regular expressions; matching texts are skipped
+store_images = false                # do not store copied images (default true)
+```
+
+`ignore_apps` compares either WM_CLASS name of the window that has the focus when the
+copy happens, in any case; `xprop WM_CLASS` and a click on a window shows them. It
+applies to every copy made there, also an entry picked from the history while that app
+has the focus, which then stays where it was in the list. `ignore_patterns` match
+anywhere in the text (use `^` and `$` for the whole text); an invalid pattern stops the
+daemon with an error naming it. Skipped copies are logged without their text.
+
 ### Appearance
 
 The `[appearance]` section sets the look of the picker window; nothing is read from

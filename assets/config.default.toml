@@ -17,6 +17,20 @@ max_entry_size_kb = 1024
 # Allowed: 1 to 51200 (50 MB). Default: 5120 (5 MB).
 max_image_size_kb = 5120
 
+# Apps whose copies are never stored, by the WM_CLASS of the window that has the
+# focus when the copy happens (find it with `xprop WM_CLASS` and a click on the
+# window). Either of its two names works, in any case. Default: none.
+# ignore_apps = ["keepassxc", "1password"]
+ignore_apps = []
+
+# Texts matching any of these regular expressions are never stored. A pattern matches
+# anywhere in the text; use ^ and $ to match the whole of it. Default: none.
+# ignore_patterns = ['^\d{16}$', 'internal\.example\.com']
+ignore_patterns = []
+
+# Whether copied images are stored. Default: true.
+store_images = true
+
 [daemon]
 # How often the clipboard watcher checks for changes, in milliseconds.
 # Lower is more responsive; higher uses slightly less CPU.
