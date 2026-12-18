@@ -24,7 +24,7 @@ toml = "1.2.3"
 # Direct X11 access to read the password manager hint that arboard does not expose;
 # same version arboard already pulls in, so no new code enters the build.
 # The xtest feature types the paste shortcut after a pick; it is code from the same crate.
-x11rb = { version = "0.13.2", features = ["xtest"] }
+x11rb = { version = "0.13.2", features = ["randr", "xtest"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
