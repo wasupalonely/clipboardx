@@ -5,6 +5,7 @@ mod render;
 pub(crate) mod state;
 
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -44,7 +45,7 @@ pub fn run() -> ExitCode {
     let mut state = PickerState::with_keys(entries, config.picker_keys);
     let chosen = match ratatui::run(|terminal| {
         let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
-        event_loop(terminal, &mut state, &mut thumbnails)
+        event_loop(terminal, &socket, &mut state, &mut thumbnails)
     }) {
         Ok(chosen) => chosen,
         Err(terminal_error) => {
@@ -53,8 +54,13 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let Some(Choice { id, paste }) = chosen else {
-        return ExitCode::SUCCESS;
+    let Choice { id, paste } = match chosen {
+        Outcome::Quit => return ExitCode::SUCCESS,
+        Outcome::Transformed => {
+            eprintln!("copied to clipboard");
+            return ExitCode::SUCCESS;
+        }
+        Outcome::Chosen(choice) => choice,
     };
     match client::copy_entry(&socket, &id, paste) {
         Ok(()) => {
@@ -91,18 +97,40 @@ fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
 
 const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Pins or unpins `id` through the daemon and shows the list in its new order.
+pub(crate) fn toggle_pin_and_relist(
+    socket: &Path,
+    state: &mut PickerState,
+    id: &str,
+) -> Result<(), crate::ipc::IpcError> {
+    client::toggle_pin(socket, id)?;
+    let entries = client::list_entries(socket, *MAX_ENTRIES_RANGE.end() as usize)?;
+    state.replace_entries(entries);
+    Ok(())
+}
+
 /// The entry the user picked and whether to paste it after copying.
 struct Choice {
     id: String,
     paste: bool,
 }
 
-/// Returns the user's choice, or `None` if the user quit.
+/// How the picker ended.
+enum Outcome {
+    Quit,
+    /// Copied (and maybe pasted) after the terminal is restored.
+    Chosen(Choice),
+    /// A transformed entry is already on the clipboard.
+    Transformed,
+}
+
+/// Runs the picker until the user picks an entry, applies an action or quits.
 fn event_loop(
     terminal: &mut DefaultTerminal,
+    socket: &Path,
     state: &mut PickerState,
     thumbnails: &mut ThumbnailCache,
-) -> io::Result<Option<Choice>> {
+) -> io::Result<Outcome> {
     loop {
         // Outside `draw`: the query writes escape codes and reads the reply from stdin.
         if thumbnails.needs_graphics() && state.selected_image_entry_id().is_some() {
@@ -123,8 +151,23 @@ fn event_loop(
         }
         match state.handle_key(key) {
             PickerAction::Continue => {}
-            PickerAction::Quit => return Ok(None),
-            PickerAction::Choose { id, paste } => return Ok(Some(Choice { id, paste })),
+            PickerAction::Quit => return Ok(Outcome::Quit),
+            PickerAction::Choose { id, paste } => {
+                return Ok(Outcome::Chosen(Choice { id, paste }));
+            }
+            // Sent from inside the picker so a failure is shown here, and the user can
+            // pick another action, instead of after the picker is gone.
+            PickerAction::Transform { id, action, paste } => {
+                match client::transform_entry(socket, &id, action, paste) {
+                    Ok(()) => return Ok(Outcome::Transformed),
+                    Err(transform_error) => state.set_notice(transform_error.to_string()),
+                }
+            }
+            PickerAction::TogglePin { id } => {
+                if let Err(pin_error) = toggle_pin_and_relist(socket, state, &id) {
+                    state.set_notice(pin_error.to_string());
+                }
+            }
         }
     }
 }

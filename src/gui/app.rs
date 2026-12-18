@@ -17,7 +17,7 @@ use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
 use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
-use crate::picker::format::{format_age, help_line, preview_title};
+use crate::picker::format::{format_age, help_line, menu_help_line, preview_title};
 use crate::picker::state::{PickerAction, PickerState};
 use crate::storage::image_store::decode_thumbnail;
 
@@ -29,7 +29,7 @@ const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the window shows: the history, or why it cannot show it.
 pub(crate) enum Content {
-    History(PickerState),
+    History(Box<PickerState>),
     /// The daemon is not running, or the history is empty.
     Message(String),
 }
@@ -85,6 +85,20 @@ impl PickerWindow {
             PickerAction::Continue => {}
             PickerAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
             PickerAction::Choose { id, paste } => self.choose(ctx, &id, paste),
+            PickerAction::Transform { id, action, paste } => {
+                match client::transform_entry(&self.socket, &id, action, paste) {
+                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                    Err(transform_error) => self.error = Some(transform_error.to_string()),
+                }
+            }
+            PickerAction::TogglePin { id } => {
+                let Content::History(state) = &mut self.content else {
+                    return;
+                };
+                self.error = crate::picker::toggle_pin_and_relist(&self.socket, state, &id)
+                    .err()
+                    .map(|pin_error| pin_error.to_string());
+            }
         }
     }
 
@@ -142,8 +156,13 @@ impl PickerWindow {
             return;
         };
         draw_search_line(ui, state);
-        // Built now: the list below needs `self` mutably.
-        let help = help_line(state.keys());
+        // Built now: the list below needs `self` mutably. A notice (such as an entry
+        // without actions) wins over the keys.
+        let footer = match (state.notice(), state.menu()) {
+            (Some(notice), _) => Err(notice.to_owned()),
+            (None, Some(_)) => Ok(menu_help_line(state.keys())),
+            (None, None) => Ok(help_line(state.keys())),
+        };
         ui.separator();
 
         let body_height = ui.available_height() - 2.0 * row_height(ui);
@@ -161,10 +180,14 @@ impl PickerWindow {
         });
 
         ui.separator();
-        match &self.error {
-            Some(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+        let footer = match &self.error {
+            Some(error) => Err(error.clone()),
+            None => footer,
+        };
+        match footer {
+            Err(error) => ui.colored_label(ui.visuals().error_fg_color, error),
             // Key names are plain ASCII: egui's bundled fonts have no arrows or emoji.
-            None => ui.weak(help),
+            Ok(help) => ui.weak(help),
         };
     }
 
@@ -172,6 +195,10 @@ impl PickerWindow {
         let Content::History(state) = &mut self.content else {
             return;
         };
+        if state.menu().is_some() {
+            self.draw_menu(ui);
+            return;
+        }
         let selected = state.selected_index();
         let mut scroll = ScrollArea::vertical()
             .id_salt("history")
@@ -206,6 +233,36 @@ impl PickerWindow {
             if choose {
                 let ctx = ui.ctx().clone();
                 let action = state.choose_selected(true);
+                self.act(&ctx, action);
+            }
+        }
+    }
+
+    /// The actions menu, in place of the list it was opened from. A click highlights an
+    /// action, a double click applies it and pastes.
+    fn draw_menu(&mut self, ui: &mut Ui) {
+        let Content::History(state) = &mut self.content else {
+            return;
+        };
+        let Some((actions, selected)) = state.menu() else {
+            return;
+        };
+        let labels: Vec<&'static str> = actions.iter().map(|action| action.label()).collect();
+        ui.strong("actions");
+        let mut clicked = None;
+        for (row, label) in labels.iter().enumerate() {
+            let response = ui.selectable_label(row == selected, *label);
+            if response.double_clicked() {
+                clicked = Some((row, true));
+            } else if response.clicked() {
+                clicked = Some((row, false));
+            }
+        }
+        if let Some((row, apply)) = clicked {
+            state.menu_select(row);
+            if apply {
+                let ctx = ui.ctx().clone();
+                let action = state.apply_selected_action(true);
                 self.act(&ctx, action);
             }
         }
@@ -289,6 +346,12 @@ fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(Vec2::new(6.0, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    // Always takes its width, so the columns stay aligned with and without pins.
+    let marker = if entry.pinned { "•" } else { "" };
+    row_ui.add_sized(
+        Vec2::new(body_size(ui) * 0.6, row_height(ui)),
+        egui::Label::new(RichText::new(marker).color(ui.visuals().hyperlink_color)),
     );
     row_ui.add_sized(
         Vec2::new(body_size(ui) * 2.4, row_height(ui)),

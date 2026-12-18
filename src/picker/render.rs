@@ -7,12 +7,12 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui_image::StatefulImage;
 use ratatui_image::picker::Picker;
 use ratatui_image::protocol::StatefulProtocol;
 
-use super::format::{format_age, help_line, preview_title};
+use super::format::{format_age, help_line, menu_help_line, preview_title};
 use super::state::PickerState;
 use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
@@ -109,8 +109,33 @@ pub(crate) fn render(frame: &mut Frame, state: &PickerState, thumbnails: &mut Th
     render_search(frame, state, search_area);
     render_list(frame, state, list_area);
     render_preview(frame, state, thumbnails, preview_area);
-    let help = format!(" type to search · {} ", help_line(state.keys()));
-    frame.render_widget(Line::from(help).dim(), help_area);
+    if state.menu().is_some() {
+        render_menu(frame, state, list_area);
+    }
+    let help_or_notice = match (state.notice(), state.menu()) {
+        (Some(notice), _) => Line::from(format!(" {notice} ")).red(),
+        (None, Some(_)) => Line::from(format!(" {} ", menu_help_line(state.keys()))).dim(),
+        (None, None) => Line::from(format!(" type to search · {} ", help_line(state.keys()))).dim(),
+    };
+    frame.render_widget(help_or_notice, help_area);
+}
+
+/// The actions menu, drawn over the list it was opened from.
+fn render_menu(frame: &mut Frame, state: &PickerState, area: Rect) {
+    let Some((actions, selected)) = state.menu() else {
+        return;
+    };
+    let items: Vec<ListItem> = actions
+        .iter()
+        .map(|action| ListItem::new(action.label()))
+        .collect();
+    let list = List::new(items)
+        .block(Block::bordered().title(" actions "))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+        .highlight_symbol("▶ ");
+    let mut list_state = ListState::default().with_selected(Some(selected));
+    frame.render_widget(Clear, area);
+    frame.render_stateful_widget(list, area, &mut list_state);
 }
 
 fn render_search(frame: &mut Frame, state: &PickerState, area: Rect) {
@@ -141,7 +166,8 @@ fn render_list(frame: &mut Frame, state: &PickerState, area: Rect) {
         .visible()
         .map(|entry| {
             let mut spans = vec![
-                Span::raw(format!("{:>6}  ", format_age(now_ms, entry.copied_at_ms))).dim(),
+                Span::raw(if entry.pinned { "•" } else { " " }),
+                Span::raw(format!("{:>5}  ", format_age(now_ms, entry.copied_at_ms))).dim(),
                 Span::raw(format!("{} ", entry.kind.icon())),
             ];
             if let Some(swatch) = color_swatch(entry) {
@@ -231,6 +257,7 @@ mod tests {
             kind: ContentKind::Color,
             image_id: None,
             expires_in_ms: None,
+            pinned: false,
         };
         let swatch = color_swatch(&entry).unwrap();
         assert_eq!(swatch.style.fg, Some(Color::Rgb(0x1e, 0x90, 0xff)));
@@ -256,6 +283,7 @@ mod tests {
             kind: ContentKind::Image,
             image_id: Some(image_id.into()),
             expires_in_ms: None,
+            pinned: false,
         }
     }
 
@@ -310,7 +338,59 @@ mod tests {
             kind: ContentKind::Secret,
             image_id: None,
             expires_in_ms: Some(30_000),
+            pinned: false,
         }
+    }
+
+    #[test]
+    fn pinned_rows_carry_a_marker() {
+        let mut pinned = crate::ipc::protocol::tests::wire("kept forever", 0);
+        pinned.pinned = true;
+        let plain = crate::ipc::protocol::tests::wire("just text", 0);
+        let state = PickerState::new(vec![pinned, plain]);
+        let mut cache = halfblock_cache(failing_fetcher());
+
+        let screen = draw_to_text(&state, &mut cache);
+
+        // Each row starts at the list border; the marker sits between it and the text.
+        let marked = screen.split("kept forever").next().unwrap();
+        let marker_line = &marked[marked.rfind("│").unwrap_or(0)..];
+        assert!(marker_line.contains('•'), "{screen}");
+        let unmarked = screen.split("just text").next().unwrap();
+        let unmarked_line = &unmarked[unmarked.rfind("│").unwrap_or(0)..];
+        assert!(!unmarked_line.contains('•'), "{screen}");
+    }
+
+    #[test]
+    fn the_actions_menu_is_drawn_over_the_list_with_its_keys() {
+        let mut state = PickerState::new(vec![crate::ipc::protocol::tests::wire("{\"a\":1}", 0)]);
+        state.handle_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Tab,
+        ));
+        let mut cache = halfblock_cache(failing_fetcher());
+
+        let screen = draw_to_text(&state, &mut cache);
+
+        assert!(screen.contains(" actions "), "{screen}");
+        assert!(screen.contains("format JSON"), "{screen}");
+        assert!(screen.contains("minify JSON"), "{screen}");
+        assert!(screen.contains("▶ format JSON"), "{screen}");
+        assert!(
+            screen.contains("Enter paste · Alt+Enter copy only · Up/Down move · Esc back"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn a_notice_replaces_the_help_line() {
+        let mut state = PickerState::new(vec![crate::ipc::protocol::tests::wire("x", 0)]);
+        state.set_notice("secrets cannot be pinned".into());
+        let mut cache = halfblock_cache(failing_fetcher());
+
+        let screen = draw_to_text(&state, &mut cache);
+
+        assert!(screen.contains("secrets cannot be pinned"), "{screen}");
+        assert!(!screen.contains("type to search ·"), "{screen}");
     }
 
     #[test]

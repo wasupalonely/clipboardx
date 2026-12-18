@@ -35,8 +35,26 @@ excludes entries containing it. An all-lowercase query ignores case; any upperca
 makes it case-sensitive. Search looks at the first 1 KB of each entry.
 
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
-entry and paste it, `Alt+Enter` to only copy it, `Ctrl+U` to clear the search, `Esc` to quit.
-All of these keys can be changed (see [Keys](#keys)).
+entry and paste it, `Alt+Enter` to only copy it, `Ctrl+U` to clear the search, `Ctrl+T` to
+pin or unpin the entry, `Esc` to quit. All of these keys can be changed (see [Keys](#keys)).
+
+`Tab` opens the actions of the selected entry. `Enter` applies the action and pastes the
+result, `Alt+Enter` only copies it, and `Esc` goes back to the list. Which actions you see
+depends on the entry:
+
+| Entry | Actions |
+|---|---|
+| URL | cURL GET, cURL POST with a JSON body |
+| JSON | format, minify (key order and numbers are kept) |
+| any text | trim spaces, UPPERCASE, lowercase, base64 encode, base64 decode |
+
+Images and secrets have no actions. If an action fails (for example, the text is not
+valid base64), the picker says why and the clipboard is left as it was. The result is
+added to the history like any other copy.
+
+Pinned entries (marked `•`) are listed first and never removed: `history.max_entries`
+counts only the entries that are not pinned. Secrets cannot be pinned, because they are
+never stored.
 
 ### How `Enter` pastes
 
@@ -188,6 +206,8 @@ up = ["Up", "Ctrl+P"]
 down = ["Down", "Ctrl+N"]
 clear_search = "Ctrl+U"
 close = ["Esc", "Ctrl+C"]
+pin = "Ctrl+T"
+actions = "Tab"
 ```
 
 Write keys as `Modifier+...+Key`, with the modifiers `Ctrl`, `Alt` and `Shift` and the

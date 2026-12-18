@@ -221,16 +221,20 @@ pub(crate) enum PickerCommand {
     Down,
     ClearSearch,
     Close,
+    Pin,
+    Actions,
 }
 
 impl PickerCommand {
-    pub const ALL: [PickerCommand; 6] = [
+    pub const ALL: [PickerCommand; 8] = [
         PickerCommand::Paste,
         PickerCommand::CopyOnly,
         PickerCommand::Up,
         PickerCommand::Down,
         PickerCommand::ClearSearch,
         PickerCommand::Close,
+        PickerCommand::Pin,
+        PickerCommand::Actions,
     ];
 
     /// Its setting in `config.toml`.
@@ -242,7 +246,15 @@ impl PickerCommand {
             PickerCommand::Down => "keys.down",
             PickerCommand::ClearSearch => "keys.clear_search",
             PickerCommand::Close => "keys.close",
+            PickerCommand::Pin => "keys.pin",
+            PickerCommand::Actions => "keys.actions",
         }
+    }
+
+    /// Commands added after the first `[keys]` release: their default keys may already
+    /// be bound to something else in an existing config.
+    fn default_yields(self) -> bool {
+        matches!(self, PickerCommand::Pin | PickerCommand::Actions)
     }
 
     fn default_bindings(self) -> &'static [&'static str] {
@@ -253,6 +265,8 @@ impl PickerCommand {
             PickerCommand::Down => &["Down", "Ctrl+N"],
             PickerCommand::ClearSearch => &["Ctrl+U"],
             PickerCommand::Close => &["Esc", "Ctrl+C"],
+            PickerCommand::Pin => &["Ctrl+T"],
+            PickerCommand::Actions => &["Tab"],
         }
     }
 }
@@ -287,7 +301,15 @@ impl PickerKeys {
     /// Builds the key map from the user's text for each command; commands missing
     /// from `texts` keep their defaults. Fails on a binding that does not parse, one
     /// the picker cannot receive, or one bound to two commands.
+    /// Every binding must be unique. The one exception: a default key of a command
+    /// added after configs were already written (see `default_yields`) is left out
+    /// when a configured key uses it, so those configs keep loading.
     pub fn from_texts(texts: &[(PickerCommand, Vec<String>)]) -> Result<Self, InvalidSetting> {
+        let configured_bindings: Vec<KeyBinding> = texts
+            .iter()
+            .flat_map(|(_, texts)| texts)
+            .filter_map(|text| parse_binding(text).ok())
+            .collect();
         let mut bindings: Vec<(KeyBinding, PickerCommand)> = Vec::new();
         for command in PickerCommand::ALL {
             let configured = texts.iter().find(|(named, _)| *named == command);
@@ -305,6 +327,12 @@ impl PickerKeys {
                     message,
                 };
                 let binding = parse_binding(text).map_err(invalid)?;
+                if configured.is_none()
+                    && command.default_yields()
+                    && configured_bindings.contains(&binding)
+                {
+                    continue;
+                }
                 check_picker_binding(&binding).map_err(invalid)?;
                 if let Some((_, other)) = bindings.iter().find(|(bound, _)| *bound == binding) {
                     return Err(invalid(format!(
@@ -512,7 +540,8 @@ mod tests {
         assert_eq!(command("Ctrl+U"), Some(PickerCommand::ClearSearch));
         assert_eq!(command("Esc"), Some(PickerCommand::Close));
         assert_eq!(command("Ctrl+C"), Some(PickerCommand::Close));
-        assert_eq!(command("Tab"), None);
+        assert_eq!(command("Ctrl+T"), Some(PickerCommand::Pin));
+        assert_eq!(command("Tab"), Some(PickerCommand::Actions));
     }
 
     #[test]
@@ -568,6 +597,59 @@ mod tests {
         assert_eq!(unparsable.message, "unknown key `Hyper` in `Ctrl+Hyper`");
         assert_eq!(typing.setting, "keys.down");
         assert!(typing.message.contains("would type into the search"));
+    }
+
+    #[test]
+    fn actions_default_to_tab() {
+        assert_eq!(PickerCommand::Actions.setting(), "keys.actions");
+        assert_eq!(
+            PickerKeys::default()
+                .first_binding(PickerCommand::Actions)
+                .map(|binding| binding.to_string()),
+            Some("Tab".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_configured_key_takes_over_the_default_of_a_newer_command() {
+        let keys = PickerKeys::from_texts(&[
+            (PickerCommand::Paste, vec!["Tab".to_owned()]),
+            (PickerCommand::Close, vec!["Ctrl+T".to_owned()]),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            keys.command_for(&parse_binding("Tab").unwrap()),
+            Some(PickerCommand::Paste)
+        );
+        assert_eq!(
+            keys.command_for(&parse_binding("Ctrl+T").unwrap()),
+            Some(PickerCommand::Close)
+        );
+        assert_eq!(keys.first_binding(PickerCommand::Actions), None);
+        assert_eq!(keys.first_binding(PickerCommand::Pin), None);
+    }
+
+    #[test]
+    fn two_configured_commands_still_cannot_share_a_key() {
+        let clash = PickerKeys::from_texts(&[
+            (PickerCommand::Paste, vec!["Tab".to_owned()]),
+            (PickerCommand::Actions, vec!["Tab".to_owned()]),
+        ])
+        .unwrap_err();
+
+        assert_eq!(clash.message, "`Tab` is already bound to keys.paste");
+    }
+
+    #[test]
+    fn pin_defaults_to_ctrl_t() {
+        assert_eq!(PickerCommand::Pin.setting(), "keys.pin");
+        assert_eq!(
+            PickerKeys::default()
+                .first_binding(PickerCommand::Pin)
+                .map(|binding| binding.to_string()),
+            Some("Ctrl+T".to_owned())
+        );
     }
 
     #[test]

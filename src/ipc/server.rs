@@ -11,6 +11,7 @@ use super::protocol::{
     IO_TIMEOUT, MAX_REQUEST_BYTES, Request, Response, WireEntry, encode_png, read_message,
     write_message,
 };
+use crate::domain::transform::TextAction;
 
 const SOCKET_DIR_MODE: u32 = 0o700;
 const SOCKET_FILE_MODE: u32 = 0o600;
@@ -25,6 +26,11 @@ pub(crate) trait DaemonBackend {
     fn paste_into_previous_window(&self) -> Result<(), String>;
     /// The decrypted thumbnail PNG of the image entry `id`.
     fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String>;
+    /// Pins the entry `id`, or unpins it; returns whether it is pinned now.
+    fn toggle_pin(&self, id: &str) -> Result<bool, String>;
+    /// Puts the text of entry `id`, transformed by `action`, on the clipboard. On error
+    /// the clipboard is left as it was.
+    fn transform(&self, id: &str, action: TextAction) -> Result<(), String>;
 }
 
 /// Answers one request using `backend`. Never fails: problems become `Response::Error`.
@@ -40,6 +46,13 @@ pub(crate) fn handle_request(request: Request, backend: &dyn DaemonBackend) -> R
         Request::Thumbnail { id } => backend.thumbnail(&id).map(|png| Response::Thumbnail {
             png: encode_png(&png),
         }),
+        Request::TogglePin { id } => backend
+            .toggle_pin(&id)
+            .map(|pinned| Response::Pinned { pinned }),
+        Request::Transform { id, action, paste } => backend
+            .transform(&id, action)
+            .and_then(|()| paste_if_requested(paste, backend))
+            .map(|()| Response::Copied),
     };
     outcome.unwrap_or_else(|message| Response::Error { message })
 }
@@ -190,6 +203,7 @@ impl Drop for SocketServer {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ipc::protocol::entry_id;
     use crate::ipc::protocol::tests::wire;
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -206,6 +220,10 @@ pub(crate) mod tests {
         pub(crate) fail_pastes: bool,
         /// Thumbnail PNGs by entry id.
         pub(crate) thumbnails: HashMap<String, Vec<u8>>,
+        /// Ids currently pinned, toggled by `toggle_pin`.
+        pub(crate) pinned: Mutex<Vec<String>>,
+        /// Every transformation put on the clipboard.
+        pub(crate) transformed: Mutex<Vec<(String, TextAction)>>,
     }
 
     impl DaemonBackend for FakeBackend {
@@ -229,6 +247,30 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn transform(&self, id: &str, action: TextAction) -> Result<(), String> {
+            if !self.entries.iter().any(|entry| entry.id == id) {
+                return Err("no history entry with that id".into());
+            }
+            self.transformed
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), action));
+            Ok(())
+        }
+
+        fn toggle_pin(&self, id: &str) -> Result<bool, String> {
+            if !self.entries.iter().any(|entry| entry.id == id) {
+                return Err("no history entry with that id".into());
+            }
+            let mut pinned = self.pinned.lock().unwrap();
+            if let Some(position) = pinned.iter().position(|pinned_id| pinned_id == id) {
+                pinned.remove(position);
+                return Ok(false);
+            }
+            pinned.push(id.to_owned());
+            Ok(true)
+        }
+
         fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
             self.thumbnails
                 .get(id)
@@ -246,6 +288,66 @@ pub(crate) mod tests {
                 .collect(),
             ..FakeBackend::default()
         }
+    }
+
+    #[test]
+    fn transform_sets_the_clipboard_then_pastes_only_when_asked() {
+        let backend = backend_with(&["{}"]);
+        let id = entry_id("{}");
+        let transform = |paste| {
+            handle_request(
+                Request::Transform {
+                    id: id.clone(),
+                    action: TextAction::JsonPretty,
+                    paste,
+                },
+                &backend,
+            )
+        };
+
+        assert_eq!(transform(false), Response::Copied);
+        assert_eq!(*backend.pastes.lock().unwrap(), 0);
+        assert_eq!(transform(true), Response::Copied);
+        assert_eq!(*backend.pastes.lock().unwrap(), 1);
+        assert_eq!(backend.transformed.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_transform_does_not_paste() {
+        let backend = backend_with(&["{}"]);
+
+        let answer = handle_request(
+            Request::Transform {
+                id: "missing".into(),
+                action: TextAction::Trim,
+                paste: true,
+            },
+            &backend,
+        );
+
+        assert_eq!(
+            answer,
+            Response::Error {
+                message: "no history entry with that id".into()
+            }
+        );
+        assert_eq!(*backend.pastes.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn toggle_pin_answers_with_the_new_state_or_the_error() {
+        let backend = backend_with(&["keep"]);
+        let id = entry_id("keep");
+        let toggle = |id: &str| handle_request(Request::TogglePin { id: id.into() }, &backend);
+
+        assert_eq!(toggle(&id), Response::Pinned { pinned: true });
+        assert_eq!(toggle(&id), Response::Pinned { pinned: false });
+        assert_eq!(
+            toggle("missing"),
+            Response::Error {
+                message: "no history entry with that id".into()
+            }
+        );
     }
 
     fn serve_line(request_line: &str, backend: &dyn DaemonBackend) -> Response {

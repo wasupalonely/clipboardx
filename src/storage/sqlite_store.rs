@@ -36,7 +36,7 @@ use crate::storage::image_store::ImageStore;
 use crate::storage::key_store::{KeyError, KeySource, resolve_key};
 
 /// Bump when the schema changes, and add the matching step to `migrate`.
-pub(crate) const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 4;
 /// First schema whose rows hold ciphertext.
 const ENCRYPTED_SCHEMA_VERSION: i64 = 3;
 
@@ -293,27 +293,43 @@ fn migrate(
              PRAGMA user_version = 2;",
         )?;
     }
-    let mut encrypted_plaintext_rows = false;
-    let mut migrated_image_ids = Vec::new();
+    let mut v3_migration = None;
     if found < 3 {
-        let encryption = encrypt_to_v3(&transaction, &cipher, &images);
-        let migration = match encryption {
-            Ok(migration) => migration,
+        match encrypt_to_v3(&transaction, &cipher, &images) {
+            Ok(migration) => v3_migration = Some(migration),
             Err((migration_error, written_files)) => {
                 undo_written_files(&written_files);
                 return Err(migration_error);
             }
-        };
-        if let Err(commit_error) = transaction.commit() {
-            undo_written_files(&migration.written_files);
-            return Err(commit_error.into());
         }
-        encrypted_plaintext_rows = migration.row_count > 0;
-        migrated_image_ids = migration.image_ids;
-    } else {
-        // Dropping an uncommitted transaction rolls it back, so a failed step leaves no half schema.
-        transaction.commit()?;
     }
+    // Every step commits together: dropping an uncommitted transaction rolls it back,
+    // so a failed step leaves the previous schema intact.
+    let upgraded = if found < 4 {
+        // Pinned entries are kept apart from `max_entries` and listed first.
+        transaction
+            .execute_batch(
+                "ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0
+                     CHECK (pinned IN (0, 1));
+                 PRAGMA user_version = 4;",
+            )
+            .map_err(StoreError::from)
+    } else {
+        Ok(())
+    };
+    let committed = upgraded.and_then(|()| transaction.commit().map_err(StoreError::from));
+    if let Err(upgrade_error) = committed {
+        if let Some(migration) = &v3_migration {
+            undo_written_files(&migration.written_files);
+        }
+        return Err(upgrade_error);
+    }
+    let encrypted_plaintext_rows = v3_migration
+        .as_ref()
+        .is_some_and(|migration| migration.row_count > 0);
+    let migrated_image_ids = v3_migration
+        .map(|migration| migration.image_ids)
+        .unwrap_or_default();
     remove_legacy_image_files(&images, &migrated_image_ids);
     Ok(Migrated {
         images,
@@ -515,10 +531,11 @@ struct SealedRow {
     image_width: Option<u32>,
     image_height: Option<u32>,
     image_png_bytes: Option<i64>,
+    pinned: bool,
 }
 
 const SEALED_ROW_COLUMNS: &str = "id, kind, content_hash, content, copied_at_ms, \
-                                  image_width, image_height, image_png_bytes";
+                                  image_width, image_height, image_png_bytes, pinned";
 
 fn sealed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SealedRow> {
     Ok(SealedRow {
@@ -530,6 +547,7 @@ fn sealed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SealedRow> {
         image_width: row.get(5)?,
         image_height: row.get(6)?,
         image_png_bytes: row.get(7)?,
+        pinned: row.get(8)?,
     })
 }
 
@@ -572,6 +590,7 @@ impl SealedRow {
             content: entry_content,
             copied_at: from_unix_millis(self.copied_at_ms),
             expires_at: None,
+            pinned: self.pinned,
         })
     }
 
@@ -609,7 +628,10 @@ impl HistoryStore for SqliteStore {
     fn load_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, StoreError> {
         select_sealed_rows(
             &self.connection,
-            "ORDER BY recency DESC LIMIT ?1",
+            "WHERE pinned = 1
+                OR id IN (SELECT id FROM entries WHERE pinned = 0
+                          ORDER BY recency DESC LIMIT ?1)
+             ORDER BY recency DESC",
             to_sql_limit(limit),
         )?
         .into_iter()
@@ -630,12 +652,12 @@ impl HistoryStore for SqliteStore {
                 entry: "being saved".into(),
                 source,
             })?;
-        // A duplicate keeps its stored ciphertext and only moves to the front.
+        // A duplicate keeps its stored ciphertext and pin, and only moves to the front.
         self.connection.execute(
             "INSERT INTO entries (content_hash, content, copied_at_ms, recency,
-                                  kind, image_width, image_height, image_png_bytes)
+                                  kind, image_width, image_height, image_png_bytes, pinned)
              VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(recency), 0) + 1 FROM entries),
-                     ?4, ?5, ?6, ?7)
+                     ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (content_hash) DO UPDATE SET
                  copied_at_ms = excluded.copied_at_ms,
                  recency      = excluded.recency",
@@ -647,6 +669,7 @@ impl HistoryStore for SqliteStore {
                 image.map(|image| image.width),
                 image.map(|image| image.height),
                 image.map(|image| to_sql_limit(image.png_bytes)),
+                entry.pinned,
             ],
         )?;
         Ok(())
@@ -658,8 +681,9 @@ impl HistoryStore for SqliteStore {
         let transaction = self.connection.transaction()?;
         let image_rows = select_sealed_rows(
             &transaction,
-            "WHERE kind = 'image'
-               AND id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
+            "WHERE kind = 'image' AND pinned = 0
+               AND id NOT IN (SELECT id FROM entries WHERE pinned = 0
+                              ORDER BY recency DESC LIMIT ?1)",
             limit,
         )?;
         let image_ids = image_rows
@@ -668,11 +692,22 @@ impl HistoryStore for SqliteStore {
             .collect::<Result<Vec<_>, _>>()?;
         let removed = transaction.execute(
             "DELETE FROM entries
-             WHERE id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
+             WHERE pinned = 0
+               AND id NOT IN (SELECT id FROM entries WHERE pinned = 0
+                              ORDER BY recency DESC LIMIT ?1)",
             [limit],
         )?;
         transaction.commit()?;
         Ok(Trimmed { removed, image_ids })
+    }
+
+    fn set_pinned(&mut self, content_hash: &[u8; 32], pinned: bool) -> Result<(), StoreError> {
+        let entry_key = self.cipher.entry_key(content_hash);
+        self.connection.execute(
+            "UPDATE entries SET pinned = ?2 WHERE content_hash = ?1",
+            params![entry_key.as_slice(), pinned],
+        )?;
+        Ok(())
     }
 
     fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), StoreError> {
@@ -754,6 +789,7 @@ mod tests {
             content: content.into(),
             copied_at: UNIX_EPOCH + Duration::from_millis(millis),
             expires_at: None,
+            pinned: false,
         }
     }
 
@@ -767,6 +803,7 @@ mod tests {
             }),
             copied_at: UNIX_EPOCH + Duration::from_millis(millis),
             expires_at: None,
+            pinned: false,
         }
     }
 
@@ -822,13 +859,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_is_migrated_to_v3_keeping_text_entries() {
+    fn v1_database_is_migrated_to_the_current_schema_keeping_text_entries() {
         let db = test_db();
         create_v1_database(&db.path, &["old", "ñandú\nnew"]);
 
         let mut store = open_at(&db.path).unwrap();
 
-        assert_eq!(user_version(&db.path), 3);
+        assert_eq!(user_version(&db.path), 4);
         let loaded = store.load_recent(10).unwrap();
         assert_eq!(contents(&loaded), vec!["ñandú\nnew", "old"]);
         assert_eq!(loaded[0].copied_at, UNIX_EPOCH + Duration::from_millis(10));
@@ -851,12 +888,98 @@ mod tests {
     }
 
     #[test]
-    fn new_database_is_created_at_schema_version_3() {
+    fn new_database_is_created_at_schema_version_4() {
         let db = test_db();
 
         open_at(&db.path).unwrap();
 
-        assert_eq!(user_version(&db.path), 3);
+        assert_eq!(user_version(&db.path), 4);
+    }
+
+    /// Turns a current database back into the v3 layout clipboardx 0.5 wrote.
+    fn downgrade_to_v3(path: &Path) {
+        Connection::open(path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE entries DROP COLUMN pinned;
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn v3_database_gains_unpinned_entries_and_keeps_its_contents() {
+        let db = test_db();
+        let mut store = open_at(&db.path).unwrap();
+        store.save(&entry_at("old", 1)).unwrap();
+        store.save(&entry_at("new", 2)).unwrap();
+        drop(store);
+        downgrade_to_v3(&db.path);
+
+        let mut store = open_at(&db.path).unwrap();
+
+        assert_eq!(user_version(&db.path), 4);
+        let loaded = store.load_recent(10).unwrap();
+        assert_eq!(contents(&loaded), ["new", "old"]);
+        assert!(loaded.iter().all(|entry| !entry.pinned));
+        store
+            .set_pinned(&EntryContent::from("old").hash(), true)
+            .unwrap();
+        assert!(store.load_recent(10).unwrap()[1].pinned);
+    }
+
+    #[test]
+    fn pins_survive_reopening_and_recopying() {
+        let db = test_db();
+        let mut store = open_at(&db.path).unwrap();
+        store.save(&entry_at("keep", 1)).unwrap();
+        store
+            .set_pinned(&EntryContent::from("keep").hash(), true)
+            .unwrap();
+        store.save(&entry_at("keep", 5)).unwrap();
+        drop(store);
+
+        let loaded = open_at(&db.path).unwrap().load_recent(10).unwrap();
+
+        assert_eq!(contents(&loaded), ["keep"]);
+        assert!(loaded[0].pinned);
+    }
+
+    #[test]
+    fn trimming_and_loading_leave_pinned_entries_out_of_the_count() {
+        let db = test_db();
+        let mut store = open_at(&db.path).unwrap();
+        store.save(&image_entry_at(&"ab".repeat(32), 1)).unwrap();
+        store
+            .set_pinned(
+                &EntryContent::Image(ImageInfo {
+                    id: "ab".repeat(32),
+                    width: 1920,
+                    height: 1080,
+                    png_bytes: 4_242,
+                })
+                .hash(),
+                true,
+            )
+            .unwrap();
+        for (text, millis) in [("a", 2), ("b", 3), ("c", 4)] {
+            store.save(&entry_at(text, millis)).unwrap();
+        }
+
+        let trimmed = store.trim_to(2).unwrap();
+
+        assert_eq!(trimmed.removed, 1);
+        assert!(trimmed.image_ids.is_empty(), "the pinned image stays");
+        let expected = [
+            "c".to_owned(),
+            "b".to_owned(),
+            format!("image:{}", "ab".repeat(32)),
+        ];
+        assert_eq!(contents(&store.load_recent(2).unwrap()), expected);
+        assert_eq!(
+            contents(&store.load_recent(1).unwrap()),
+            ["c".to_owned(), format!("image:{}", "ab".repeat(32))]
+        );
     }
 
     /// Adds the v2 columns to a v1 database, like clipboardx 0.2 did, then stores
@@ -939,7 +1062,7 @@ mod tests {
 
         let opened = open_with(&db.path, &MemoryKeySource::with_key(&test_key())).unwrap();
 
-        assert_eq!(user_version(&db.path), 3);
+        assert_eq!(user_version(&db.path), 4);
         let loaded = opened.store.load_recent(10).unwrap();
         assert_eq!(
             contents(&loaded),

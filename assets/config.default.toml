@@ -6,6 +6,7 @@
 
 [history]
 # How many clipboard entries to keep. Oldest entries are removed first.
+# Pinned entries are kept on top of this number and never removed.
 # Allowed: 1 to 10000. Default: 100.
 max_entries = 100
 
@@ -68,6 +69,11 @@ up = ["Up", "Ctrl+P"]
 down = ["Down", "Ctrl+N"]
 clear_search = "Ctrl+U"
 close = ["Esc", "Ctrl+C"]
+# Pin the selected entry, or unpin it. Pinned entries are listed first and kept.
+pin = "Ctrl+T"
+# Open the actions menu of the selected entry (cURL, JSON, base64, case, trim).
+# In the menu, the paste and copy-only keys apply the action; close goes back.
+actions = "Tab"
 
 [appearance]
 # The look of the picker window (the terminal picker uses your terminal's colors).
