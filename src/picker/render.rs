@@ -19,7 +19,7 @@ use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
 use crate::storage::image_store::decode_thumbnail;
 
-const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter copy · Ctrl+U clear · Esc quit ";
+const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter paste · Alt+Enter copy only · Ctrl+U clear · Esc quit ";
 
 /// Gets the thumbnail PNG of an image entry, by its wire id.
 pub(crate) type ThumbnailFetcher = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;

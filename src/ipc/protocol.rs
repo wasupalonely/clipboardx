@@ -28,8 +28,14 @@ pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) enum Request {
     /// Most recent entries first, at most `limit` of them.
     List { limit: usize },
-    /// Put the history entry with this `id` back on the system clipboard.
-    Copy { id: String },
+    /// Put the history entry with this `id` back on the system clipboard and, with
+    /// `paste`, also paste it into the window that had the focus before the picker.
+    /// Optional on the wire so older pickers still parse as copy-only.
+    Copy {
+        id: String,
+        #[serde(default)]
+        paste: bool,
+    },
     /// The decrypted thumbnail of the image entry with this `id`; the picker never
     /// reads the (encrypted) image files itself.
     Thumbnail { id: String },
@@ -327,6 +333,26 @@ pub(crate) mod tests {
         assert_eq!(
             serde_json::to_string(&Response::Copied).unwrap(),
             r#"{"type":"copied"}"#
+        );
+    }
+
+    #[test]
+    fn copy_request_carries_the_paste_flag_and_defaults_it_to_false() {
+        let request = Request::Copy {
+            id: "ab".into(),
+            paste: true,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&request).unwrap(),
+            r#"{"type":"copy","id":"ab","paste":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"type":"copy","id":"ab"}"#).unwrap(),
+            Request::Copy {
+                id: "ab".into(),
+                paste: false
+            }
         );
     }
 

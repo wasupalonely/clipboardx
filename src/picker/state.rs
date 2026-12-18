@@ -19,8 +19,12 @@ pub(crate) const MAX_QUERY_CHARS: usize = 256;
 pub(crate) enum PickerAction {
     Continue,
     Quit,
-    /// Copy the entry with this id and exit.
-    Choose(String),
+    /// Copy the entry with this id and exit; with `paste`, also paste it where the
+    /// focus was before the picker opened.
+    Choose {
+        id: String,
+        paste: bool,
+    },
 }
 
 pub(crate) struct PickerState {
@@ -101,13 +105,19 @@ impl PickerState {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Alt+Enter rather than Shift+Enter: most terminals send the same byte for
+        // Enter and Shift+Enter, while Alt+Enter arrives as ESC + Enter everywhere.
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         match key.code {
             KeyCode::Esc => return PickerAction::Quit,
             KeyCode::Char('c') if ctrl => return PickerAction::Quit,
             KeyCode::Enter => {
                 return match self.selected_entry() {
-                    Some(entry) => PickerAction::Choose(entry.id.clone()),
+                    Some(entry) => PickerAction::Choose {
+                        id: entry.id.clone(),
+                        paste: !alt,
+                    },
                     None => PickerAction::Continue,
                 };
             }
@@ -226,6 +236,10 @@ mod tests {
         state.handle_key(KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL))
     }
 
+    fn pasted(id: String) -> PickerAction {
+        PickerAction::Choose { id, paste: true }
+    }
+
     fn type_text(state: &mut PickerState, text: &str) {
         for letter in text.chars() {
             press(state, KeyCode::Char(letter));
@@ -341,7 +355,33 @@ mod tests {
 
         let action = press(&mut state, KeyCode::Enter);
 
-        assert_eq!(action, PickerAction::Choose(entry_id("second")));
+        assert_eq!(action, pasted(entry_id("second")));
+    }
+
+    #[test]
+    fn alt_enter_chooses_selected_entry_to_copy_without_pasting() {
+        let mut state = picker(&["first", "second"]);
+        press(&mut state, KeyCode::Down);
+
+        let action = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+
+        assert_eq!(
+            action,
+            PickerAction::Choose {
+                id: entry_id("second"),
+                paste: false
+            }
+        );
+    }
+
+    #[test]
+    fn alt_enter_with_no_matches_does_nothing() {
+        let mut state = picker(&["abc"]);
+        type_text(&mut state, "zzz");
+
+        let action = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+
+        assert_eq!(action, PickerAction::Continue);
     }
 
     #[test]
@@ -425,7 +465,7 @@ mod tests {
         assert_eq!(state.match_count(), 1);
         assert_eq!(
             press(&mut state, KeyCode::Enter),
-            PickerAction::Choose("wire-pixels".into())
+            pasted("wire-pixels".into())
         );
     }
 
@@ -451,7 +491,7 @@ mod tests {
         assert_eq!(state.match_count(), 1);
         assert_eq!(
             press(&mut state, KeyCode::Enter),
-            PickerAction::Choose(entry_id("hunter2"))
+            pasted(entry_id("hunter2"))
         );
     }
 

@@ -11,6 +11,7 @@
 mod backend;
 mod expiry;
 mod password_hint;
+mod paste;
 mod watcher;
 
 use std::path::Path;

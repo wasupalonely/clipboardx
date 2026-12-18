@@ -47,6 +47,10 @@ impl DaemonBackend for HistoryBackend {
         }
     }
 
+    fn paste_into_previous_window(&self) -> Result<(), String> {
+        super::paste::schedule_paste()
+    }
+
     fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
         // Text, and secrets in particular, have no thumbnail: nothing is decrypted for them.
         match self.find_content(id)? {

@@ -55,9 +55,14 @@ pub(crate) fn list_entries(socket: &Path, limit: usize) -> Result<Vec<WireEntry>
     }
 }
 
-/// Asks the daemon to put the entry with `id` back on the clipboard.
-pub(crate) fn copy_entry(socket: &Path, id: &str) -> Result<(), IpcError> {
-    match send_request(socket, &Request::Copy { id: id.to_owned() })? {
+/// Asks the daemon to put the entry with `id` back on the clipboard and, with `paste`,
+/// to paste it into the window that had the focus before the picker.
+pub(crate) fn copy_entry(socket: &Path, id: &str, paste: bool) -> Result<(), IpcError> {
+    let request = Request::Copy {
+        id: id.to_owned(),
+        paste,
+    };
+    match send_request(socket, &request)? {
         Response::Copied => Ok(()),
         Response::Error { message } => Err(IpcError::Daemon(message)),
         unexpected => Err(IpcError::Protocol(format!(
@@ -90,10 +95,11 @@ mod tests {
         let backend = spawn_server(&socket, backend_with(&["first", "second"]));
 
         let entries = list_entries(&socket, 10).unwrap();
-        copy_entry(&socket, "chosen-id").unwrap();
+        copy_entry(&socket, "chosen-id", true).unwrap();
 
         assert_eq!(entries, vec![wire("first", 0), wire("second", 1)]);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["chosen-id"]);
+        assert_eq!(*backend.pastes.lock().unwrap(), 1);
     }
 
     #[test]
@@ -128,7 +134,7 @@ mod tests {
             },
         );
 
-        let copy_error = copy_entry(&socket, "x").unwrap_err();
+        let copy_error = copy_entry(&socket, "x", false).unwrap_err();
 
         assert!(
             matches!(copy_error, IpcError::Daemon(message) if message == "clipboard unavailable")
