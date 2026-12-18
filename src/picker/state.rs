@@ -67,6 +67,10 @@ pub(crate) enum PickerAction {
         id: String,
         paste: bool,
     },
+    /// Pin the entry with this id, or unpin it, then list the entries again.
+    TogglePin {
+        id: String,
+    },
 }
 
 pub(crate) struct PickerState {
@@ -79,6 +83,8 @@ pub(crate) struct PickerState {
     /// When the entries arrived; secrets' time left is counted from here.
     listed_at: Instant,
     keys: PickerKeys,
+    /// A message for the user (such as why a pin failed), shown until the next key.
+    notice: Option<String>,
 }
 
 impl PickerState {
@@ -98,6 +104,7 @@ impl PickerState {
             matcher: Matcher::new(Config::DEFAULT),
             listed_at: Instant::now(),
             keys,
+            notice: None,
         };
         state.refilter();
         state
@@ -157,10 +164,19 @@ impl PickerState {
         &self.keys
     }
 
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub fn set_notice(&mut self, notice: String) {
+        self.notice = Some(notice);
+    }
+
     /// Configured bindings come first (see `PickerKeys::command_for_pressed`); any other
     /// printable character (without Ctrl) types into the search, and Backspace deletes
     /// from it.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
+        self.notice = None;
         let command = binding_of(key).and_then(|binding| self.keys.command_for_pressed(&binding));
         if let Some(command) = command {
             return self.run(command);
@@ -198,6 +214,12 @@ impl PickerState {
                 self.set_query(String::new());
                 PickerAction::Continue
             }
+            PickerCommand::Pin => match self.selected_entry() {
+                Some(entry) => PickerAction::TogglePin {
+                    id: entry.id.clone(),
+                },
+                None => PickerAction::Continue,
+            },
         }
     }
 
@@ -215,6 +237,20 @@ impl PickerState {
 
     /// Highlights the row at `index` within `visible()`, as a mouse click does.
     /// Rows past the end are ignored so a stale click cannot select nothing.
+    /// Swaps in a fresh list from the daemon (after a pin changed the order), keeping
+    /// the search and, when it is still there, the highlighted entry.
+    pub fn replace_entries(&mut self, entries: Vec<WireEntry>) {
+        let selected_id = self.selected_entry().map(|entry| entry.id.clone());
+        self.entries = entries;
+        self.listed_at = Instant::now();
+        self.refilter();
+        let still_listed =
+            selected_id.and_then(|id| self.visible().position(|entry| entry.id == id));
+        if let Some(position) = still_listed {
+            self.selected = position;
+        }
+    }
+
     pub fn select(&mut self, index: usize) {
         if index < self.matches.len() {
             self.selected = index;
@@ -284,6 +320,7 @@ mod tests {
             kind: crate::domain::content_kind::classify(content),
             image_id: None,
             expires_in_ms: None,
+            pinned: false,
         }
     }
 
@@ -296,6 +333,7 @@ mod tests {
             kind: crate::domain::content_kind::ContentKind::Image,
             image_id: Some(image_id.into()),
             expires_in_ms: None,
+            pinned: false,
         }
     }
 
@@ -449,6 +487,63 @@ mod tests {
 
         state.select(7);
         assert_eq!(state.selected_entry().unwrap().preview, "third");
+    }
+
+    #[test]
+    fn a_notice_lasts_until_the_next_key() {
+        let mut state = picker(&["first"]);
+        state.set_notice("secrets cannot be pinned".into());
+
+        assert_eq!(state.notice(), Some("secrets cannot be pinned"));
+        press(&mut state, KeyCode::Down);
+        assert_eq!(state.notice(), None);
+    }
+
+    #[test]
+    fn ctrl_t_asks_to_toggle_the_pin_of_the_selection() {
+        let mut state = picker(&["first", "second"]);
+        press(&mut state, KeyCode::Down);
+
+        assert_eq!(
+            press_ctrl(&mut state, 't'),
+            PickerAction::TogglePin {
+                id: entry_id("second")
+            }
+        );
+    }
+
+    #[test]
+    fn ctrl_t_with_nothing_selected_does_nothing() {
+        let mut state = picker(&["first"]);
+        type_text(&mut state, "zzz");
+
+        assert_eq!(press_ctrl(&mut state, 't'), PickerAction::Continue);
+    }
+
+    #[test]
+    fn replacing_the_entries_keeps_the_search_and_the_selected_entry() {
+        let mut state = picker(&["apple", "banana", "apricot"]);
+        type_text(&mut state, "ap");
+        press(&mut state, KeyCode::Down);
+        let selected = state.selected_entry().unwrap().id.clone();
+
+        let mut reordered = ["apricot", "zebra", "apple", "banana"].map(entry).to_vec();
+        reordered[0].pinned = true;
+        state.replace_entries(reordered);
+
+        assert_eq!(state.query(), "ap");
+        assert_eq!(state.selected_entry().unwrap().id, selected);
+        assert_eq!(state.match_count(), 2);
+        assert!(state.visible().any(|shown| shown.pinned));
+    }
+
+    #[test]
+    fn replacing_the_entries_without_the_selected_one_selects_the_first() {
+        let mut state = picker(&["gone", "stays"]);
+
+        state.replace_entries(["stays"].map(entry).to_vec());
+
+        assert_eq!(state.selected_entry().unwrap().preview, "stays");
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub(crate) trait DaemonBackend {
     fn paste_into_previous_window(&self) -> Result<(), String>;
     /// The decrypted thumbnail PNG of the image entry `id`.
     fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String>;
+    /// Pins the entry `id`, or unpins it; returns whether it is pinned now.
+    fn toggle_pin(&self, id: &str) -> Result<bool, String>;
 }
 
 /// Answers one request using `backend`. Never fails: problems become `Response::Error`.
@@ -40,6 +42,9 @@ pub(crate) fn handle_request(request: Request, backend: &dyn DaemonBackend) -> R
         Request::Thumbnail { id } => backend.thumbnail(&id).map(|png| Response::Thumbnail {
             png: encode_png(&png),
         }),
+        Request::TogglePin { id } => backend
+            .toggle_pin(&id)
+            .map(|pinned| Response::Pinned { pinned }),
     };
     outcome.unwrap_or_else(|message| Response::Error { message })
 }
@@ -190,6 +195,7 @@ impl Drop for SocketServer {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::ipc::protocol::entry_id;
     use crate::ipc::protocol::tests::wire;
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -206,6 +212,8 @@ pub(crate) mod tests {
         pub(crate) fail_pastes: bool,
         /// Thumbnail PNGs by entry id.
         pub(crate) thumbnails: HashMap<String, Vec<u8>>,
+        /// Ids currently pinned, toggled by `toggle_pin`.
+        pub(crate) pinned: Mutex<Vec<String>>,
     }
 
     impl DaemonBackend for FakeBackend {
@@ -229,6 +237,19 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn toggle_pin(&self, id: &str) -> Result<bool, String> {
+            if !self.entries.iter().any(|entry| entry.id == id) {
+                return Err("no history entry with that id".into());
+            }
+            let mut pinned = self.pinned.lock().unwrap();
+            if let Some(position) = pinned.iter().position(|pinned_id| pinned_id == id) {
+                pinned.remove(position);
+                return Ok(false);
+            }
+            pinned.push(id.to_owned());
+            Ok(true)
+        }
+
         fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
             self.thumbnails
                 .get(id)
@@ -246,6 +267,22 @@ pub(crate) mod tests {
                 .collect(),
             ..FakeBackend::default()
         }
+    }
+
+    #[test]
+    fn toggle_pin_answers_with_the_new_state_or_the_error() {
+        let backend = backend_with(&["keep"]);
+        let id = entry_id("keep");
+        let toggle = |id: &str| handle_request(Request::TogglePin { id: id.into() }, &backend);
+
+        assert_eq!(toggle(&id), Response::Pinned { pinned: true });
+        assert_eq!(toggle(&id), Response::Pinned { pinned: false });
+        assert_eq!(
+            toggle("missing"),
+            Response::Error {
+                message: "no history entry with that id".into()
+            }
+        );
     }
 
     fn serve_line(request_line: &str, backend: &dyn DaemonBackend) -> Response {

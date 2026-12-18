@@ -196,6 +196,7 @@ struct RawKeys {
     down: Option<OneOrMany>,
     clear_search: Option<OneOrMany>,
     close: Option<OneOrMany>,
+    pin: Option<OneOrMany>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,6 +241,7 @@ impl RawKeys {
             (PickerCommand::Down, self.down),
             (PickerCommand::ClearSearch, self.clear_search),
             (PickerCommand::Close, self.close),
+            (PickerCommand::Pin, self.pin),
         ];
         let texts: Vec<(PickerCommand, Vec<String>)> = configured
             .into_iter()
@@ -839,6 +841,20 @@ mod tests {
                 .to_string()
                 .contains("unknown field `foreground`"),
             "{unknown_color}"
+        );
+    }
+
+    #[test]
+    fn pin_key_can_be_changed() {
+        let keys = parse("[keys]\npin = \"Ctrl+Y\"\n")
+            .unwrap()
+            .config
+            .picker_keys;
+
+        assert_eq!(
+            keys.first_binding(PickerCommand::Pin)
+                .map(|binding| binding.to_string()),
+            Some("Ctrl+Y".to_owned())
         );
     }
 

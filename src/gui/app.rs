@@ -85,6 +85,14 @@ impl PickerWindow {
             PickerAction::Continue => {}
             PickerAction::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
             PickerAction::Choose { id, paste } => self.choose(ctx, &id, paste),
+            PickerAction::TogglePin { id } => {
+                let Content::History(state) = &mut self.content else {
+                    return;
+                };
+                self.error = crate::picker::toggle_pin_and_relist(&self.socket, state, &id)
+                    .err()
+                    .map(|pin_error| pin_error.to_string());
+            }
         }
     }
 
@@ -289,6 +297,12 @@ fn draw_row(ui: &mut Ui, entry: &WireEntry, selected: bool, now_ms: i64) -> egui
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(Vec2::new(6.0, 0.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    // Always takes its width, so the columns stay aligned with and without pins.
+    let marker = if entry.pinned { "•" } else { "" };
+    row_ui.add_sized(
+        Vec2::new(body_size(ui) * 0.6, row_height(ui)),
+        egui::Label::new(RichText::new(marker).color(ui.visuals().hyperlink_color)),
     );
     row_ui.add_sized(
         Vec2::new(body_size(ui) * 2.4, row_height(ui)),

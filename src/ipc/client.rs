@@ -71,6 +71,17 @@ pub(crate) fn copy_entry(socket: &Path, id: &str, paste: bool) -> Result<(), Ipc
     }
 }
 
+/// Asks the daemon to pin the entry `id`, or unpin it; returns whether it is pinned now.
+pub(crate) fn toggle_pin(socket: &Path, id: &str) -> Result<bool, IpcError> {
+    match send_request(socket, &Request::TogglePin { id: id.to_owned() })? {
+        Response::Pinned { pinned } => Ok(pinned),
+        Response::Error { message } => Err(IpcError::Daemon(message)),
+        unexpected => Err(IpcError::Protocol(format!(
+            "expected pinned, got {unexpected:?}"
+        ))),
+    }
+}
+
 /// Asks the daemon for the thumbnail PNG of the image entry `id`.
 pub(crate) fn fetch_thumbnail(socket: &Path, id: &str) -> Result<Vec<u8>, IpcError> {
     match send_request(socket, &Request::Thumbnail { id: id.to_owned() })? {
@@ -100,6 +111,18 @@ mod tests {
         assert_eq!(entries, vec![wire("first", 0), wire("second", 1)]);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["chosen-id"]);
         assert_eq!(*backend.pastes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn toggle_pin_round_trips_over_the_socket() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        let backend = spawn_server(&socket, backend_with(&["keep"]));
+        let id = crate::ipc::protocol::entry_id("keep");
+
+        assert!(toggle_pin(&socket, &id).unwrap());
+        assert!(!toggle_pin(&socket, &id).unwrap());
+        assert!(backend.pinned.lock().unwrap().is_empty());
     }
 
     #[test]

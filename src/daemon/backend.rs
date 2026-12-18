@@ -27,7 +27,7 @@ impl DaemonBackend for HistoryBackend {
         let now = SystemTime::now();
         Ok(recorder
             .history()
-            .iter()
+            .listed()
             .take(limit)
             .map(|entry| wire_entry(entry, now))
             .collect())
@@ -49,6 +49,23 @@ impl DaemonBackend for HistoryBackend {
 
     fn paste_into_previous_window(&self) -> Result<(), String> {
         super::paste::schedule_paste()
+    }
+
+    fn toggle_pin(&self, id: &str) -> Result<bool, String> {
+        let mut recorder = lock_recorder(&self.recorder);
+        let entry = recorder
+            .history()
+            .iter()
+            .find(|entry| content_id(&entry.content) == id)
+            .ok_or("no history entry with that id; it may have been removed")?;
+        if entry.is_secret() {
+            return Err("secrets cannot be pinned: they are never stored".into());
+        }
+        let (content, pin) = (entry.content.clone(), !entry.pinned);
+        recorder
+            .set_pinned(&content, pin)
+            .map_err(|pin_error| pin_error.to_string())?
+            .ok_or_else(|| "no history entry with that id; it may have been removed".into())
     }
 
     fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {

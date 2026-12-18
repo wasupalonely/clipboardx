@@ -221,16 +221,18 @@ pub(crate) enum PickerCommand {
     Down,
     ClearSearch,
     Close,
+    Pin,
 }
 
 impl PickerCommand {
-    pub const ALL: [PickerCommand; 6] = [
+    pub const ALL: [PickerCommand; 7] = [
         PickerCommand::Paste,
         PickerCommand::CopyOnly,
         PickerCommand::Up,
         PickerCommand::Down,
         PickerCommand::ClearSearch,
         PickerCommand::Close,
+        PickerCommand::Pin,
     ];
 
     /// Its setting in `config.toml`.
@@ -242,6 +244,7 @@ impl PickerCommand {
             PickerCommand::Down => "keys.down",
             PickerCommand::ClearSearch => "keys.clear_search",
             PickerCommand::Close => "keys.close",
+            PickerCommand::Pin => "keys.pin",
         }
     }
 
@@ -253,6 +256,7 @@ impl PickerCommand {
             PickerCommand::Down => &["Down", "Ctrl+N"],
             PickerCommand::ClearSearch => &["Ctrl+U"],
             PickerCommand::Close => &["Esc", "Ctrl+C"],
+            PickerCommand::Pin => &["Ctrl+T"],
         }
     }
 }
@@ -568,6 +572,17 @@ mod tests {
         assert_eq!(unparsable.message, "unknown key `Hyper` in `Ctrl+Hyper`");
         assert_eq!(typing.setting, "keys.down");
         assert!(typing.message.contains("would type into the search"));
+    }
+
+    #[test]
+    fn pin_defaults_to_ctrl_t() {
+        assert_eq!(PickerCommand::Pin.setting(), "keys.pin");
+        assert_eq!(
+            PickerKeys::default()
+                .first_binding(PickerCommand::Pin)
+                .map(|binding| binding.to_string()),
+            Some("Ctrl+T".to_owned())
+        );
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod render;
 pub(crate) mod state;
 
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -44,7 +45,7 @@ pub fn run() -> ExitCode {
     let mut state = PickerState::with_keys(entries, config.picker_keys);
     let chosen = match ratatui::run(|terminal| {
         let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
-        event_loop(terminal, &mut state, &mut thumbnails)
+        event_loop(terminal, &socket, &mut state, &mut thumbnails)
     }) {
         Ok(chosen) => chosen,
         Err(terminal_error) => {
@@ -91,6 +92,18 @@ fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
 
 const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Pins or unpins `id` through the daemon and shows the list in its new order.
+pub(crate) fn toggle_pin_and_relist(
+    socket: &Path,
+    state: &mut PickerState,
+    id: &str,
+) -> Result<(), crate::ipc::IpcError> {
+    client::toggle_pin(socket, id)?;
+    let entries = client::list_entries(socket, *MAX_ENTRIES_RANGE.end() as usize)?;
+    state.replace_entries(entries);
+    Ok(())
+}
+
 /// The entry the user picked and whether to paste it after copying.
 struct Choice {
     id: String,
@@ -100,6 +113,7 @@ struct Choice {
 /// Returns the user's choice, or `None` if the user quit.
 fn event_loop(
     terminal: &mut DefaultTerminal,
+    socket: &Path,
     state: &mut PickerState,
     thumbnails: &mut ThumbnailCache,
 ) -> io::Result<Option<Choice>> {
@@ -125,6 +139,11 @@ fn event_loop(
             PickerAction::Continue => {}
             PickerAction::Quit => return Ok(None),
             PickerAction::Choose { id, paste } => return Ok(Some(Choice { id, paste })),
+            PickerAction::TogglePin { id } => {
+                if let Err(pin_error) = toggle_pin_and_relist(socket, state, &id) {
+                    state.set_notice(pin_error.to_string());
+                }
+            }
         }
     }
 }

@@ -65,6 +65,7 @@ pub(crate) fn help_line(keys: &PickerKeys) -> String {
         (key_of(PickerCommand::CopyOnly), "copy only"),
         (movement, "move"),
         (key_of(PickerCommand::ClearSearch), "clear"),
+        (key_of(PickerCommand::Pin), "pin"),
         (key_of(PickerCommand::Close), "close"),
     ];
     parts
@@ -82,7 +83,7 @@ mod tests {
     fn help_line_lists_the_default_keys() {
         assert_eq!(
             help_line(&PickerKeys::default()),
-            "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close"
+            "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Ctrl+T pin · Esc close"
         );
     }
 
@@ -97,7 +98,7 @@ mod tests {
 
         assert_eq!(
             help_line(&keys),
-            "Tab paste · Up move · Ctrl+U clear · Esc close"
+            "Tab paste · Up move · Ctrl+U clear · Ctrl+T pin · Esc close"
         );
     }
 
@@ -134,6 +135,7 @@ mod tests {
             kind: ContentKind::Text,
             image_id: None,
             expires_in_ms: None,
+            pinned: false,
         };
 
         assert_eq!(
@@ -152,6 +154,7 @@ mod tests {
             kind: ContentKind::Json,
             image_id: None,
             expires_in_ms: None,
+            pinned: false,
         };
 
         assert_eq!(preview_title(&entry, None), " JSON · 6 B ");

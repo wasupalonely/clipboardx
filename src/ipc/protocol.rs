@@ -39,6 +39,8 @@ pub(crate) enum Request {
     /// The decrypted thumbnail of the image entry with this `id`; the picker never
     /// reads the (encrypted) image files itself.
     Thumbnail { id: String },
+    /// Pin the entry with this `id`, or unpin it if it is pinned.
+    TogglePin { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,10 @@ pub(crate) enum Response {
     /// A thumbnail PNG, base64-encoded so it fits the JSON line protocol.
     Thumbnail {
         png: String,
+    },
+    /// The entry's pin after `TogglePin`.
+    Pinned {
+        pinned: bool,
     },
     Error {
         message: String,
@@ -88,6 +94,9 @@ pub(crate) struct WireEntry {
     /// Absent for regular entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_ms: Option<u64>,
+    /// Pinned entries come first in a list. Absent when false, so older peers agree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 /// Hex identifier of a copied text.
@@ -120,6 +129,7 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry, now: SystemTime) -> WireEntry {
             expires_in_ms: entry
                 .expires_at
                 .map(|expires_at| millis_until(expires_at, now)),
+            pinned: false,
         },
         EntryContent::Text(text) => WireEntry {
             id: entry_id(text),
@@ -129,6 +139,7 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry, now: SystemTime) -> WireEntry {
             kind: classify(text),
             image_id: None,
             expires_in_ms: None,
+            pinned: entry.pinned,
         },
         // The summary doubles as the searchable text, so "image" finds every picture.
         EntryContent::Image(image) => WireEntry {
@@ -139,6 +150,7 @@ pub(crate) fn wire_entry(entry: &ClipboardEntry, now: SystemTime) -> WireEntry {
             kind: ContentKind::Image,
             image_id: Some(image.id.clone()),
             expires_in_ms: None,
+            pinned: entry.pinned,
         },
     }
 }
@@ -204,6 +216,44 @@ pub(crate) mod tests {
             kind: classify(content),
             image_id: None,
             expires_in_ms: None,
+            pinned: false,
+        }
+    }
+
+    #[test]
+    fn pinned_flag_travels_only_when_set() {
+        let mut entry = history_entry("keep");
+        entry.pinned = true;
+        let pinned = wire_entry(&entry, SystemTime::now());
+
+        assert!(pinned.pinned);
+        assert!(
+            serde_json::to_string(&pinned)
+                .unwrap()
+                .contains("\"pinned\":true")
+        );
+        let plain = serde_json::to_string(&wire("x", 1)).unwrap();
+        assert!(!plain.contains("pinned"), "{plain}");
+        let older_daemon: WireEntry = serde_json::from_str(&plain).unwrap();
+        assert!(!older_daemon.pinned);
+    }
+
+    #[test]
+    fn toggle_pin_request_and_answer_round_trip() {
+        let request = Request::TogglePin { id: "abc".into() };
+        let answer = Response::Pinned { pinned: true };
+
+        for (json, expected) in [
+            (
+                serde_json::to_string(&request).unwrap(),
+                "{\"type\":\"toggle_pin\",\"id\":\"abc\"}",
+            ),
+            (
+                serde_json::to_string(&answer).unwrap(),
+                "{\"type\":\"pinned\",\"pinned\":true}",
+            ),
+        ] {
+            assert_eq!(json, expected);
         }
     }
 
@@ -244,6 +294,7 @@ pub(crate) mod tests {
                 kind: ContentKind::Image,
                 image_id: Some(image.id.clone()),
                 expires_in_ms: None,
+                pinned: false,
             }
         );
         assert_ne!(wired.id, entry_id(&image.id));
@@ -391,6 +442,7 @@ pub(crate) mod tests {
                 kind: ContentKind::Secret,
                 image_id: None,
                 expires_in_ms: Some(17_500),
+                pinned: false,
             }
         );
         assert!(!serde_json::to_string(&wired).unwrap().contains("hunter2"));
