@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ContentKind {
+pub(crate) enum ContentKind {
     Text,
     Json,
     Url,
@@ -45,7 +45,7 @@ impl ContentKind {
 const MAX_PATH_CHARS: usize = 4_096;
 
 /// Classifies `content`, trying the most specific kinds first.
-pub fn classify(content: &str) -> ContentKind {
+pub(crate) fn classify(content: &str) -> ContentKind {
     let trimmed = content.trim();
 
     if trimmed.is_empty() {
@@ -153,7 +153,7 @@ fn looks_like_code(text: &str) -> bool {
 }
 
 /// Parses `#rgb`, `#rgba`, `#rrggbb` or `#rrggbbaa` into an RGB triple (alpha ignored).
-pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
+pub(crate) fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
     let digits = text.trim().strip_prefix('#')?;
     if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
         return None;

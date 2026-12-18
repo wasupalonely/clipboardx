@@ -20,11 +20,13 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use crate::history::{ClipboardEntry, EntryContent, ImageInfo, from_unix_millis, to_unix_millis};
-use crate::recorder::{HistoryStore, Trimmed};
+use crate::domain::history::{
+    ClipboardEntry, EntryContent, ImageInfo, from_unix_millis, to_unix_millis,
+};
+use crate::domain::recorder::{HistoryStore, Trimmed};
 
 /// Bump when the schema changes, and add the matching step to `migrate`.
-pub const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 2;
 
 /// Permissions for every file holding clipboard data (database, images).
 pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -35,7 +37,7 @@ const KIND_IMAGE: &str = "image";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
-pub enum StoreError {
+pub(crate) enum StoreError {
     Io { path: PathBuf, source: io::Error },
     Sqlite(rusqlite::Error),
     UnsupportedSchema { found: i64, supported: i64 },
@@ -79,7 +81,7 @@ impl From<rusqlite::Error> for StoreError {
     }
 }
 
-pub struct SqliteStore {
+pub(crate) struct SqliteStore {
     connection: Connection,
 }
 
@@ -374,7 +376,7 @@ mod tests {
                     "INSERT INTO entries (content_hash, content, copied_at_ms, recency)
                      VALUES (?1, ?2, ?3, ?4)",
                     params![
-                        crate::history::content_hash(content),
+                        crate::domain::history::content_hash(content),
                         content,
                         recency as i64 * 10,
                         recency as i64 + 1

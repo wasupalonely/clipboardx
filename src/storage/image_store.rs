@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops};
 
-use crate::history::ImageInfo;
-use crate::sqlite_store::{PRIVATE_FILE_MODE, StoreError, prepare_private_dir};
+use crate::domain::history::ImageInfo;
+use crate::storage::sqlite_store::{PRIVATE_FILE_MODE, StoreError, prepare_private_dir};
 
 /// Longest side of a thumbnail, in pixels.
-pub const THUMBNAIL_MAX_SIDE: u32 = 256;
+pub(crate) const THUMBNAIL_MAX_SIDE: u32 = 256;
 
 const FULL_SUFFIX: &str = ".png";
 const THUMBNAIL_SUFFIX: &str = ".thumb.png";
@@ -33,14 +33,14 @@ const RGBA_BYTES_PER_PIXEL: u64 = 4;
 
 /// An image ready to be stored: its metadata plus both encoded PNG files.
 #[derive(Debug, Clone)]
-pub struct EncodedImage {
+pub(crate) struct EncodedImage {
     pub info: ImageInfo,
     pub png: Vec<u8>,
     pub thumbnail_png: Vec<u8>,
 }
 
 #[derive(Debug)]
-pub enum ImageError {
+pub(crate) enum ImageError {
     /// The pixel buffer does not match `width × height` RGBA pixels.
     InvalidDimensions {
         width: usize,
@@ -87,7 +87,7 @@ impl std::error::Error for ImageError {
 /// 256 MB of raw RGBA: an 8K screenshot (7680×4320) is about 133 MB.
 const MAX_RAW_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
 
-pub fn encode_image(
+pub(crate) fn encode_image(
     width: usize,
     height: usize,
     rgba: Vec<u8>,
@@ -158,7 +158,7 @@ fn thumbnail_size(width: u32, height: u32) -> (u32, u32) {
 
 /// The private directory holding image files.
 #[derive(Debug)]
-pub struct ImageStore {
+pub(crate) struct ImageStore {
     dir: PathBuf,
 }
 

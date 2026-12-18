@@ -5,22 +5,22 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::ipc::WireEntry;
+use crate::ipc::protocol::WireEntry;
 
 /// Longer queries add nothing to a fuzzy search, and each keystroke re-scores every
 /// entry, so a huge accidental paste would otherwise freeze the picker.
-pub const MAX_QUERY_CHARS: usize = 256;
+pub(crate) const MAX_QUERY_CHARS: usize = 256;
 
 /// What the picker should do after a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PickerAction {
+pub(crate) enum PickerAction {
     Continue,
     Quit,
     /// Copy the entry with this id and exit.
     Choose(String),
 }
 
-pub struct PickerState {
+pub(crate) struct PickerState {
     entries: Vec<WireEntry>,
     query: String,
     /// Indices into `entries`, best match first.
@@ -152,7 +152,7 @@ impl PickerState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::entry_id;
+    use crate::ipc::protocol::entry_id;
 
     fn entry(content: &str) -> WireEntry {
         WireEntry {
@@ -160,7 +160,7 @@ mod tests {
             preview: content.to_owned(),
             size_bytes: content.len(),
             copied_at_ms: 0,
-            kind: crate::content_kind::classify(content),
+            kind: crate::domain::content_kind::classify(content),
         }
     }
 

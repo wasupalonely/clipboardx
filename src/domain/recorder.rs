@@ -7,12 +7,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::io;
 
-use crate::history::{ClipboardEntry, EntryContent, History, PushOutcome, SizeLimits};
-use crate::image_store::{EncodedImage, ImageStore};
+use crate::domain::history::{ClipboardEntry, EntryContent, History, PushOutcome, SizeLimits};
+use crate::storage::image_store::{EncodedImage, ImageStore};
 
 /// What `HistoryStore::trim_to` removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Trimmed {
+pub(crate) struct Trimmed {
     /// How many entries were deleted.
     pub removed: usize,
     /// Ids of the deleted image entries, whose files must be deleted too.
@@ -20,7 +20,7 @@ pub struct Trimmed {
 }
 
 /// What a persistent backend must provide. Entries are always ordered newest first.
-pub trait HistoryStore {
+pub(crate) trait HistoryStore {
     type Error: std::error::Error;
 
     /// Returns at most `limit` entries, newest first.
@@ -34,7 +34,7 @@ pub trait HistoryStore {
 }
 
 #[derive(Debug)]
-pub enum RecorderError<E> {
+pub(crate) enum RecorderError<E> {
     /// The history database failed.
     Store(E),
     /// Writing a new image's files failed; the image was not recorded.
@@ -65,7 +65,7 @@ impl<E: std::error::Error + 'static> std::error::Error for RecorderError<E> {
     }
 }
 
-pub struct Recorder<S: HistoryStore> {
+pub(crate) struct Recorder<S: HistoryStore> {
     history: History,
     store: S,
     images: ImageStore,
@@ -169,6 +169,7 @@ impl<S: HistoryStore> Recorder<S> {
         &self.history
     }
 
+    #[cfg(test)]
     pub fn images(&self) -> &ImageStore {
         &self.images
     }
@@ -177,7 +178,7 @@ impl<S: HistoryStore> Recorder<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image_store::tests::test_image;
+    use crate::storage::image_store::tests::test_image;
     use std::time::SystemTime;
     use tempfile::TempDir;
 

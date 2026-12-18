@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// An image copied to the clipboard. Only its metadata lives in memory and in the
 /// database; the pixels are stored on disk as PNG files named after `id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImageInfo {
+pub(crate) struct ImageInfo {
     /// Hex blake3 hash of the raw RGBA pixels.
     pub id: String,
     pub width: u32,
@@ -24,7 +24,7 @@ impl ImageInfo {
 
 /// What a history entry holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntryContent {
+pub(crate) enum EntryContent {
     Text(String),
     Image(ImageInfo),
 }
@@ -84,7 +84,7 @@ impl From<&str> for EntryContent {
 
 /// A single captured clipboard value.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClipboardEntry {
+pub(crate) struct ClipboardEntry {
     pub content: EntryContent,
     pub copied_at: SystemTime,
 }
@@ -92,7 +92,7 @@ pub struct ClipboardEntry {
 /// Largest entries the history accepts. Text and images have separate limits
 /// because screenshots are routinely much larger than copied text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SizeLimits {
+pub(crate) struct SizeLimits {
     pub max_text_bytes: usize,
     /// Measured on the encoded PNG, which is what ends up on disk.
     pub max_image_bytes: usize,
@@ -100,7 +100,7 @@ pub struct SizeLimits {
 
 /// What happened when a new value was offered to the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PushOutcome {
+pub(crate) enum PushOutcome {
     /// The value was new and is now the most recent entry.
     Added,
     /// The value already existed; it was moved to the front instead of duplicated.
@@ -113,7 +113,7 @@ pub enum PushOutcome {
 
 /// Bounded history ordered from newest (index 0) to oldest.
 #[derive(Debug)]
-pub struct History {
+pub(crate) struct History {
     entries: VecDeque<ClipboardEntry>,
     capacity: usize,
     limits: SizeLimits,
@@ -197,6 +197,7 @@ impl History {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -208,7 +209,7 @@ impl History {
 }
 
 /// Stable fingerprint of a clipboard value, used to deduplicate and to identify entries.
-pub fn content_hash(content: &str) -> [u8; 32] {
+pub(crate) fn content_hash(content: &str) -> [u8; 32] {
     *blake3::hash(content.as_bytes()).as_bytes()
 }
 
@@ -216,19 +217,19 @@ pub fn content_hash(content: &str) -> [u8; 32] {
 ///
 /// Uses blake3's key-derivation mode, a separate hash domain from `content_hash`,
 /// so no copied text can ever produce the same fingerprint as an image.
-pub fn image_content_hash(image_id: &str) -> [u8; 32] {
+pub(crate) fn image_content_hash(image_id: &str) -> [u8; 32] {
     blake3::derive_key("clipboardx image entry v1", image_id.as_bytes())
 }
 
 /// Milliseconds since the Unix epoch; times before 1970 become 0.
-pub fn to_unix_millis(time: SystemTime) -> i64 {
+pub(crate) fn to_unix_millis(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .map(|since_epoch| i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
 /// Inverse of `to_unix_millis`; negative values become the epoch.
-pub fn from_unix_millis(millis: i64) -> SystemTime {
+pub(crate) fn from_unix_millis(millis: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(u64::try_from(millis).unwrap_or(0))
 }
 
@@ -236,7 +237,7 @@ pub fn from_unix_millis(millis: i64) -> SystemTime {
 ///
 /// Counts characters, not bytes: slicing a `String` by bytes would panic
 /// in the middle of a multi-byte character such as "ñ" or an emoji.
-pub fn preview(content: &str, max_chars: usize) -> String {
+pub(crate) fn preview(content: &str, max_chars: usize) -> String {
     let single_line = content.replace('\n', "⏎");
 
     if single_line.chars().count() <= max_chars {

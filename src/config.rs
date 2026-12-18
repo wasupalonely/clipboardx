@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 /// Commented config written on first run; also the source of truth for defaults.
-pub const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
+pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
 
-pub const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
-pub const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
-pub const MAX_IMAGE_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=51_200;
-pub const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
+pub(crate) const MAX_ENTRIES_RANGE: RangeInclusive<u64> = 1..=10_000;
+pub(crate) const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
+pub(crate) const MAX_IMAGE_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=51_200;
+pub(crate) const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
 
 const DEFAULT_MAX_ENTRIES: u64 = 100;
 const DEFAULT_MAX_ENTRY_SIZE_KB: u64 = 1_024;
@@ -28,7 +28,7 @@ const DEFAULT_WATCH_INTERVAL_MS: u64 = 100;
 
 /// Validated settings, always inside their allowed ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
     pub max_entries: usize,
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
@@ -37,7 +37,7 @@ pub struct Config {
 
 /// A setting the user asked for that had to be adjusted to fit its limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigWarning {
+pub(crate) struct ConfigWarning {
     pub setting: &'static str,
     pub requested: u64,
     pub applied: u64,
@@ -60,13 +60,13 @@ impl fmt::Display for ConfigWarning {
 
 /// Result of loading: the usable config plus anything the user should know about.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedConfig {
+pub(crate) struct LoadedConfig {
     pub config: Config,
     pub warnings: Vec<ConfigWarning>,
 }
 
 #[derive(Debug)]
-pub enum ConfigError {
+pub(crate) enum ConfigError {
     Read {
         path: PathBuf,
         source: io::Error,
@@ -152,7 +152,7 @@ impl Default for RawDaemon {
 }
 
 /// Parses config text, applying defaults for missing keys and clamping out-of-range values.
-pub fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
+pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
     let raw: RawConfig = toml::from_str(toml_text)?;
     let mut warnings = Vec::new();
 
@@ -213,7 +213,7 @@ fn to_usize(clamped_value: u64) -> usize {
 }
 
 /// Reads the config at `path`, creating it from the default template if it does not exist.
-pub fn load_or_create(path: &Path) -> Result<LoadedConfig, ConfigError> {
+pub(crate) fn load_or_create(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let toml_text = match fs::read_to_string(path) {
         Ok(existing_text) => existing_text,
         Err(read_error) if read_error.kind() == io::ErrorKind::NotFound => {
@@ -260,7 +260,9 @@ fn write_default_template(path: &Path) -> Result<(), ConfigError> {
 
 /// Config location following the XDG spec: `$XDG_CONFIG_HOME/clipboardx/config.toml`,
 /// falling back to `$HOME/.config/clipboardx/config.toml`.
-pub fn default_path() -> Option<PathBuf> {
+// Unused since the daemon reads `paths::config_file` directly; kept until removal is decided.
+#[allow(dead_code)]
+pub(crate) fn default_path() -> Option<PathBuf> {
     crate::paths::config_file()
 }
 
