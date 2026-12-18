@@ -1,8 +1,10 @@
 //! Copied images on disk, kept apart from the database.
 //!
-//! Each image is stored twice, named after its pixel hash: `<id>.png` at full
-//! resolution and `<id>.thumb.png`, a precomputed thumbnail so previews never
-//! have to decode a full screenshot.
+//! Each image is stored twice: `<name>.enc` at full resolution and
+//! `<name>.thumb.enc`, a precomputed thumbnail so previews never have to decode a
+//! full screenshot. Both are PNGs encrypted with the history key (see `crypto`), and
+//! `<name>` is a keyed hash of the image's pixel hash, so neither the pixels nor
+//! their hash can be read from the directory without the key.
 //!
 //! Security: the directory is `0700` and files are `0600`, created with
 //! `O_NOFOLLOW` through a fresh temporary file, the same guarantees as the
@@ -15,19 +17,24 @@ use std::fs;
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::{DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, RgbaImage, imageops};
 
 use crate::domain::history::{EncodedImage, ImageInfo};
 use crate::domain::recorder::ImageFiles;
+use crate::storage::crypto::{Cipher, image_file_aad};
 use crate::storage::sqlite_store::{PRIVATE_FILE_MODE, StoreError, prepare_private_dir};
 
 /// Longest side of a thumbnail, in pixels.
 pub(crate) const THUMBNAIL_MAX_SIDE: u32 = 256;
 
-const FULL_SUFFIX: &str = ".png";
-const THUMBNAIL_SUFFIX: &str = ".thumb.png";
+const FULL_SUFFIX: &str = ".enc";
+const THUMBNAIL_SUFFIX: &str = ".thumb.enc";
+/// Plaintext names used before encryption at rest (schema v2 and older).
+const LEGACY_FULL_SUFFIX: &str = ".png";
+const LEGACY_THUMBNAIL_SUFFIX: &str = ".thumb.png";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 const IMAGE_ID_HEX_LEN: usize = 64;
 const RGBA_BYTES_PER_PIXEL: u64 = 4;
@@ -213,33 +220,42 @@ fn thumbnail_size(width: u32, height: u32) -> (u32, u32) {
     (scale(width), scale(height))
 }
 
-/// The private directory holding image files.
-#[derive(Debug)]
+/// The private directory holding image files, encrypted with the history's key.
+#[derive(Debug, Clone)]
 pub(crate) struct ImageStore {
     dir: PathBuf,
+    cipher: Arc<Cipher>,
 }
 
 impl ImageStore {
     /// Opens (or creates) the image directory with private permissions.
-    pub fn open(dir: &Path) -> Result<Self, StoreError> {
+    pub fn open(dir: &Path, cipher: Arc<Cipher>) -> Result<Self, StoreError> {
         prepare_private_dir(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            cipher,
         })
     }
 
-    /// Path of the full-resolution PNG for `image_id`.
+    /// Path of the encrypted full-resolution PNG for `image_id`.
     pub fn full_path(&self, image_id: &str) -> io::Result<PathBuf> {
         self.file_path(image_id, FULL_SUFFIX)
     }
 
-    /// Path of the thumbnail PNG for `image_id`.
+    /// Path of the encrypted thumbnail PNG for `image_id`.
     pub fn thumbnail_path(&self, image_id: &str) -> io::Result<PathBuf> {
         self.file_path(image_id, THUMBNAIL_SUFFIX)
     }
 
+    /// Files are named after a keyed hash of the id, so the pixel hash is not on disk.
     fn file_path(&self, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
-        image_file_path(&self.dir, image_id, suffix)
+        let stem = self.file_stem(image_id)?;
+        Ok(self.dir.join(format!("{stem}{suffix}")))
+    }
+
+    fn file_stem(&self, image_id: &str) -> io::Result<String> {
+        validate_image_id(image_id)?;
+        Ok(self.cipher.image_file_stem(image_id))
     }
 
     /// Writes both files of `image`. Writing an image that is already stored does nothing.
@@ -249,8 +265,48 @@ impl ImageStore {
             return Ok(());
         }
         // The full file goes last: once it exists, the thumbnail is guaranteed to exist too.
-        write_private_file(&self.thumbnail_path(&image.info.id)?, &image.thumbnail_png)?;
-        write_private_file(&full_path, &image.png)
+        self.write_sealed(&image.info.id, FileRole::Thumbnail, &image.thumbnail_png)?;
+        self.write_sealed(&image.info.id, FileRole::Full, &image.png)?;
+        Ok(())
+    }
+
+    /// Encrypts `png` bound to its role and name, then writes it in place atomically.
+    fn write_sealed(&self, image_id: &str, role: FileRole, png: &[u8]) -> io::Result<PathBuf> {
+        let stem = self.file_stem(image_id)?;
+        let path = self.dir.join(format!("{stem}{}", role.suffix()));
+        let sealed = self
+            .cipher
+            .seal(png, &image_file_aad(role.name(), &stem))
+            .map_err(|seal_error| {
+                io::Error::other(format!("cannot encrypt {}: {seal_error}", path.display()))
+            })?;
+        write_private_file(&path, &sealed)?;
+        Ok(path)
+    }
+
+    /// Reads and decrypts one file; a file that fails to decrypt is an error naming it.
+    fn read_sealed(&self, image_id: &str, role: FileRole) -> io::Result<Vec<u8>> {
+        let stem = self.file_stem(image_id)?;
+        let path = self.dir.join(format!("{stem}{}", role.suffix()));
+        let sealed = read_image_file(&path)?;
+        self.cipher
+            .open(&sealed, &image_file_aad(role.name(), &stem))
+            .map_err(|open_error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("cannot decrypt {}: {open_error}", path.display()),
+                )
+            })
+    }
+
+    /// The decrypted thumbnail PNG of `image_id`.
+    pub fn read_thumbnail(&self, image_id: &str) -> io::Result<Vec<u8>> {
+        self.read_sealed(image_id, FileRole::Thumbnail)
+    }
+
+    /// The decrypted full-resolution PNG of `image_id`.
+    pub fn read_full_image(&self, image_id: &str) -> io::Result<Vec<u8>> {
+        self.read_sealed(image_id, FileRole::Full)
     }
 
     /// Deletes both files of `image_id`; files that are already gone are not an error.
@@ -259,9 +315,20 @@ impl ImageStore {
         remove_if_present(&self.full_path(image_id)?)
     }
 
-    /// Deletes every file whose image id is not in `referenced`, including leftovers
-    /// of interrupted writes. Returns how many files were removed.
+    /// Deletes every file that is not a finished encrypted file of an image in
+    /// `referenced`: leftovers of interrupted writes, and plaintext files from older
+    /// versions that a migration could not delete. Returns how many files were removed.
     pub fn remove_orphans(&self, referenced: &HashSet<&str>) -> io::Result<usize> {
+        let kept_names: HashSet<String> = referenced
+            .iter()
+            .filter_map(|image_id| self.file_stem(image_id).ok())
+            .flat_map(|stem| {
+                [
+                    format!("{stem}{FULL_SUFFIX}"),
+                    format!("{stem}{THUMBNAIL_SUFFIX}"),
+                ]
+            })
+            .collect();
         let mut removed = 0;
         for dir_entry in fs::read_dir(&self.dir)? {
             let dir_entry = dir_entry?;
@@ -269,17 +336,79 @@ impl ImageStore {
                 continue;
             }
             let file_name = dir_entry.file_name();
-            let file_name = file_name.to_string_lossy();
-            let image_id = file_name.split('.').next().unwrap_or_default();
-            // Only finished `.png` / `.thumb.png` files are kept; a leftover `.tmp` from an
-            // interrupted write is garbage even when its image is referenced.
-            let is_finished_file = file_name.ends_with(".png");
-            if !is_finished_file || !referenced.contains(image_id) {
+            if !kept_names.contains(file_name.to_string_lossy().as_ref()) {
                 remove_if_present(&dir_entry.path())?;
                 removed += 1;
             }
         }
         Ok(removed)
+    }
+
+    /// Encrypts the plaintext files clipboardx ≤ 0.2 wrote for `image_id` under their
+    /// new names, leaving the plaintext files in place (they are deleted only after the
+    /// database migration commits). A missing plaintext file is skipped: its entry was
+    /// already without it. Every path written is pushed to `written` as soon as it
+    /// exists, even when a later file fails, so a failed migration can undo them all.
+    pub(crate) fn encrypt_legacy_files(
+        &self,
+        image_id: &str,
+        written: &mut Vec<PathBuf>,
+    ) -> io::Result<()> {
+        // Thumbnail first, like `write`: once the full file exists, the thumbnail does too.
+        for role in [FileRole::Thumbnail, FileRole::Full] {
+            let legacy_path = image_file_path(&self.dir, image_id, role.legacy_suffix())?;
+            let png = match read_image_file(&legacy_path) {
+                Ok(png) => png,
+                Err(missing) if missing.kind() == io::ErrorKind::NotFound => continue,
+                Err(read_error) => {
+                    return Err(io::Error::new(
+                        read_error.kind(),
+                        format!("{}: {read_error}", legacy_path.display()),
+                    ));
+                }
+            };
+            written.push(self.write_sealed(image_id, role, &png)?);
+        }
+        Ok(())
+    }
+
+    /// Deletes the plaintext files an older clipboardx wrote for `image_id`.
+    pub(crate) fn remove_legacy_files(&self, image_id: &str) -> io::Result<()> {
+        for role in [FileRole::Thumbnail, FileRole::Full] {
+            remove_if_present(&image_file_path(&self.dir, image_id, role.legacy_suffix())?)?;
+        }
+        Ok(())
+    }
+}
+
+/// Which of an image's two files; part of the associated data, so a thumbnail
+/// cannot be swapped in as the full image or the other way round.
+#[derive(Debug, Clone, Copy)]
+enum FileRole {
+    Full,
+    Thumbnail,
+}
+
+impl FileRole {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Thumbnail => "thumbnail",
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Full => FULL_SUFFIX,
+            Self::Thumbnail => THUMBNAIL_SUFFIX,
+        }
+    }
+
+    fn legacy_suffix(self) -> &'static str {
+        match self {
+            Self::Full => LEGACY_FULL_SUFFIX,
+            Self::Thumbnail => LEGACY_THUMBNAIL_SUFFIX,
+        }
     }
 }
 
@@ -300,25 +429,20 @@ impl ImageFiles for ImageStore {
     }
 }
 
-/// Reads the thumbnail of `image_id` without creating or changing anything, so the
-/// picker can preview images while leaving the daemon's data directory untouched.
-pub(crate) fn read_thumbnail(images_dir: &Path, image_id: &str) -> io::Result<Vec<u8>> {
-    read_image_file(&image_file_path(images_dir, image_id, THUMBNAIL_SUFFIX)?)
-}
-
-/// Reads the full-resolution PNG of `image_id`, read-only like `read_thumbnail`.
-pub(crate) fn read_full_image(images_dir: &Path, image_id: &str) -> io::Result<Vec<u8>> {
-    read_image_file(&image_file_path(images_dir, image_id, FULL_SUFFIX)?)
-}
-
-/// Ids are validated before they become file names, so a tampered row cannot escape `dir`.
-fn image_file_path(dir: &Path, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
-    if !is_valid_image_id(image_id) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid image id {image_id:?}"),
-        ));
+fn validate_image_id(image_id: &str) -> io::Result<()> {
+    if is_valid_image_id(image_id) {
+        return Ok(());
     }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("invalid image id {image_id:?}"),
+    ))
+}
+
+/// Path of a legacy plaintext file, named by the id itself. Ids are validated before
+/// they become file names, so a tampered row cannot escape `dir`.
+fn image_file_path(dir: &Path, image_id: &str, suffix: &str) -> io::Result<PathBuf> {
+    validate_image_id(image_id)?;
     Ok(dir.join(format!("{image_id}{suffix}")))
 }
 
@@ -397,7 +521,7 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
 
@@ -407,10 +531,36 @@ mod tests {
         encode_image(width, height, rgba).unwrap()
     }
 
+    pub(crate) fn test_cipher() -> Arc<Cipher> {
+        Arc::new(Cipher::new(&crate::storage::crypto::tests::test_key()))
+    }
+
     fn open_store() -> (TempDir, ImageStore) {
         let scratch = tempfile::tempdir().unwrap();
-        let store = ImageStore::open(&scratch.path().join("clipboardx").join("images")).unwrap();
+        let store = ImageStore::open(
+            &scratch.path().join("clipboardx").join("images"),
+            test_cipher(),
+        )
+        .unwrap();
         (scratch, store)
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG";
+
+    /// Writes the plaintext files an older clipboardx left for `image`.
+    fn write_legacy_files(dir: &Path, image: &EncodedImage) {
+        fs::write(dir.join(format!("{}.png", image.info.id)), &image.png).unwrap();
+        fs::write(
+            dir.join(format!("{}.thumb.png", image.info.id)),
+            &image.thumbnail_png,
+        )
+        .unwrap();
     }
 
     fn mode_of(path: &Path) -> u32 {
@@ -482,10 +632,11 @@ mod tests {
 
         let full_path = store.full_path(&image.info.id).unwrap();
         let thumbnail_path = store.thumbnail_path(&image.info.id).unwrap();
-        assert_eq!(decoded_size(&fs::read(&full_path).unwrap()), (600, 300));
-        assert_eq!(fs::read(&full_path).unwrap().len(), image.info.png_bytes);
+        let full_png = store.read_full_image(&image.info.id).unwrap();
+        assert_eq!(decoded_size(&full_png), (600, 300));
+        assert_eq!(full_png.len(), image.info.png_bytes);
         assert_eq!(
-            decoded_size(&fs::read(&thumbnail_path).unwrap()),
+            decoded_size(&store.read_thumbnail(&image.info.id).unwrap()),
             (256, 128)
         );
         assert_eq!(mode_of(&full_path), 0o600);
@@ -522,7 +673,7 @@ mod tests {
         let images_dir = scratch.path().join("images");
         std::os::unix::fs::symlink(&real_dir, &images_dir).unwrap();
 
-        let open_error = ImageStore::open(&images_dir).unwrap_err();
+        let open_error = ImageStore::open(&images_dir, test_cipher()).unwrap_err();
 
         assert!(matches!(open_error, StoreError::SymlinkRefused { .. }));
         assert_eq!(mode_of(&real_dir), 0o755);
@@ -582,13 +733,13 @@ mod tests {
     #[test]
     fn leftover_temp_file_of_a_referenced_image_is_removed() {
         let scratch = tempfile::tempdir().unwrap();
-        let store = ImageStore::open(&scratch.path().join("images")).unwrap();
+        let store = ImageStore::open(&scratch.path().join("images"), test_cipher()).unwrap();
         let encoded = encode_image(2, 2, vec![7; 16]).unwrap();
         store.write(&encoded).unwrap();
         let leftover = store
             .full_path(&encoded.info.id)
             .unwrap()
-            .with_extension("png.tmp");
+            .with_extension("enc.tmp");
         fs::write(&leftover, "partial").unwrap();
         let referenced: HashSet<&str> = [encoded.info.id.as_str()].into_iter().collect();
 
@@ -605,7 +756,10 @@ mod tests {
         let orphan = test_image(2, 2, 2);
         store.write(&kept).unwrap();
         store.write(&orphan).unwrap();
-        let leftover = store.dir.join(format!("{}.png.tmp", orphan.info.id));
+        let leftover = store.dir.join(format!(
+            "{}.tmp",
+            store.full_path(&orphan.info.id).unwrap().display()
+        ));
         fs::write(&leftover, b"partial").unwrap();
 
         let removed = store
@@ -626,9 +780,10 @@ mod tests {
         let image = test_image(600, 300, 5);
         store.write(&image).unwrap();
 
-        let thumbnail = read_thumbnail(&store.dir, &image.info.id).unwrap();
-
-        assert_eq!(thumbnail, image.thumbnail_png);
+        assert_eq!(
+            store.read_thumbnail(&image.info.id).unwrap(),
+            image.thumbnail_png
+        );
     }
 
     #[test]
@@ -637,10 +792,120 @@ mod tests {
         let image = test_image(3, 3, 5);
         store.write(&image).unwrap();
 
-        assert_eq!(
-            read_full_image(&store.dir, &image.info.id).unwrap(),
-            image.png
+        assert_eq!(store.read_full_image(&image.info.id).unwrap(), image.png);
+    }
+
+    #[test]
+    fn files_on_disk_have_keyed_names_and_hold_no_png() {
+        let (_scratch, store) = open_store();
+        let image = test_image(20, 10, 5);
+        store.write(&image).unwrap();
+
+        let mut names = Vec::new();
+        for dir_entry in fs::read_dir(&store.dir).unwrap() {
+            let dir_entry = dir_entry.unwrap();
+            let bytes = fs::read(dir_entry.path()).unwrap();
+            assert!(!contains(&bytes, PNG_SIGNATURE), "{:?}", dir_entry.path());
+            assert!(!contains(&bytes, &image.png[16..]));
+            names.push(dir_entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        assert_eq!(names.len(), 2);
+        assert!(
+            names.iter().all(|name| !name.contains(&image.info.id)),
+            "{names:?}"
         );
+        let stem = test_cipher().image_file_stem(&image.info.id);
+        assert_eq!(
+            names,
+            vec![format!("{stem}.enc"), format!("{stem}.thumb.enc")]
+        );
+    }
+
+    #[test]
+    fn files_cannot_be_read_with_another_key() {
+        let (_scratch, store) = open_store();
+        let image = test_image(4, 4, 5);
+        store.write(&image).unwrap();
+        let other_key = crate::storage::crypto::MasterKey::from_bytes([9; 32]);
+        let full_path = store.full_path(&image.info.id).unwrap();
+        let sealed = fs::read(&full_path).unwrap();
+        let stem = test_cipher().image_file_stem(&image.info.id);
+
+        let opened = Cipher::new(&other_key).open(&sealed, &image_file_aad("full", &stem));
+
+        assert!(opened.is_err());
+    }
+
+    #[test]
+    fn thumbnail_swapped_with_the_full_image_fails_with_an_error_naming_the_file() {
+        let (_scratch, store) = open_store();
+        let image = test_image(4, 4, 5);
+        store.write(&image).unwrap();
+        let full_path = store.full_path(&image.info.id).unwrap();
+        let thumbnail_path = store.thumbnail_path(&image.info.id).unwrap();
+        fs::copy(&full_path, &thumbnail_path).unwrap();
+
+        let read_error = store.read_thumbnail(&image.info.id).unwrap_err();
+
+        assert_eq!(read_error.kind(), io::ErrorKind::InvalidData);
+        let message = read_error.to_string();
+        assert!(message.starts_with("cannot decrypt"), "{message}");
+        assert!(
+            message.contains(&thumbnail_path.display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn legacy_plaintext_files_are_encrypted_under_the_new_names_and_then_removed() {
+        let (_scratch, store) = open_store();
+        let image = test_image(30, 20, 5);
+        write_legacy_files(&store.dir, &image);
+
+        let mut written = Vec::new();
+        store
+            .encrypt_legacy_files(&image.info.id, &mut written)
+            .unwrap();
+
+        assert_eq!(written.len(), 2);
+        assert_eq!(store.read_full_image(&image.info.id).unwrap(), image.png);
+        assert_eq!(
+            store.read_thumbnail(&image.info.id).unwrap(),
+            image.thumbnail_png
+        );
+        // Plaintext stays until the database commits; then it is deleted.
+        assert!(store.dir.join(format!("{}.png", image.info.id)).exists());
+        store.remove_legacy_files(&image.info.id).unwrap();
+        assert!(!store.dir.join(format!("{}.png", image.info.id)).exists());
+        assert!(
+            !store
+                .dir
+                .join(format!("{}.thumb.png", image.info.id))
+                .exists()
+        );
+        // An image whose plaintext files are already gone is skipped, not an error.
+        let mut none_written = Vec::new();
+        store
+            .encrypt_legacy_files(&"cd".repeat(32), &mut none_written)
+            .unwrap();
+        assert!(none_written.is_empty());
+    }
+
+    #[test]
+    fn orphan_cleanup_removes_leftover_plaintext_files_of_referenced_images() {
+        let (_scratch, store) = open_store();
+        let image = test_image(4, 4, 5);
+        store.write(&image).unwrap();
+        write_legacy_files(&store.dir, &image);
+
+        let removed = store
+            .remove_orphans(&HashSet::from([image.info.id.as_str()]))
+            .unwrap();
+
+        assert_eq!(removed, 2);
+        assert!(store.full_path(&image.info.id).unwrap().exists());
+        assert!(store.thumbnail_path(&image.info.id).unwrap().exists());
     }
 
     #[test]
@@ -652,29 +917,18 @@ mod tests {
         std::os::unix::fs::symlink(&victim, store.thumbnail_path(&image_id).unwrap()).unwrap();
         std::os::unix::fs::symlink(&victim, store.full_path(&image_id).unwrap()).unwrap();
 
-        assert!(read_thumbnail(&store.dir, &image_id).is_err());
-        assert!(read_full_image(&store.dir, &image_id).is_err());
+        assert!(store.read_thumbnail(&image_id).is_err());
+        assert!(store.read_full_image(&image_id).is_err());
     }
 
     #[test]
     fn reading_refuses_invalid_ids() {
         let (_scratch, store) = open_store();
 
-        let refused = read_thumbnail(&store.dir, "../../etc/passwd").unwrap_err();
+        let refused = store.read_thumbnail("../../etc/passwd").unwrap_err();
 
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
-        assert!(read_full_image(&store.dir, &"A".repeat(64)).is_err());
-    }
-
-    #[test]
-    fn reading_never_creates_a_missing_images_directory() {
-        let scratch = tempfile::tempdir().unwrap();
-        let images_dir = scratch.path().join("clipboardx").join("images");
-
-        let missing = read_thumbnail(&images_dir, &"ab".repeat(32)).unwrap_err();
-
-        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
-        assert!(!scratch.path().join("clipboardx").exists());
+        assert!(store.read_full_image(&"A".repeat(64)).is_err());
     }
 
     #[test]

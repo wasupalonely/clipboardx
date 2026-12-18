@@ -76,13 +76,14 @@ impl PickerState {
         self.entries.get(entry_index)
     }
 
-    /// Image file id of the highlighted entry, when it is an image.
-    pub fn selected_image_id(&self) -> Option<&str> {
+    /// Wire id of the highlighted entry when it is an image, to ask the daemon for
+    /// its thumbnail.
+    pub fn selected_image_entry_id(&self) -> Option<&str> {
         let entry = self.selected_entry()?;
         if entry.kind != ContentKind::Image {
             return None;
         }
-        entry.image_id.as_deref()
+        Some(entry.id.as_str())
     }
 
     /// Whole seconds left before the secret `entry` expires, `elapsed_ms` after the
@@ -406,13 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn selected_image_id_is_only_set_for_image_entries() {
+    fn selected_image_entry_id_is_only_set_for_image_entries() {
         let mut state = PickerState::new(vec![image_entry("pixels"), entry("text")]);
 
-        assert_eq!(state.selected_image_id(), Some("pixels"));
+        assert_eq!(state.selected_image_entry_id(), Some("wire-pixels"));
 
         press(&mut state, KeyCode::Down);
-        assert_eq!(state.selected_image_id(), None);
+        assert_eq!(state.selected_image_entry_id(), None);
     }
 
     #[test]

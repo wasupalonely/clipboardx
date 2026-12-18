@@ -5,9 +5,13 @@ edition = "2024"
 
 [dependencies]
 arboard = "3"
+base64 = "0.23.1"
 blake3 = "1.8.9"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 clipboard-master = "4"
+getrandom = "0.3"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }
 libc = "0.2.191"
 nucleo-matcher = "0.3.1"
 ratatui = "0.30.2"
@@ -19,6 +23,7 @@ toml = "1.2.3"
 # Direct X11 access to read the password manager hint that arboard does not expose;
 # same version arboard already pulls in, so no new code enters the build.
 x11rb = "0.13.2"
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

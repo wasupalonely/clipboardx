@@ -3,6 +3,8 @@
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::content_kind::{ContentKind, classify};
@@ -28,14 +30,37 @@ pub(crate) enum Request {
     List { limit: usize },
     /// Put the history entry with this `id` back on the system clipboard.
     Copy { id: String },
+    /// The decrypted thumbnail of the image entry with this `id`; the picker never
+    /// reads the (encrypted) image files itself.
+    Thumbnail { id: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Response {
-    Entries { entries: Vec<WireEntry> },
+    Entries {
+        entries: Vec<WireEntry>,
+    },
     Copied,
-    Error { message: String },
+    /// A thumbnail PNG, base64-encoded so it fits the JSON line protocol.
+    Thumbnail {
+        png: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+/// Encodes PNG bytes for `Response::Thumbnail`.
+pub(crate) fn encode_png(png: &[u8]) -> String {
+    BASE64.encode(png)
+}
+
+/// Decodes the PNG bytes of a `Response::Thumbnail`.
+pub(crate) fn decode_png(encoded: &str) -> Result<Vec<u8>, String> {
+    BASE64
+        .decode(encoded)
+        .map_err(|decode_error| format!("thumbnail is not valid base64: {decode_error}"))
 }
 
 /// A history entry as sent over the socket: an identifier plus a bounded preview.
@@ -214,6 +239,29 @@ pub(crate) mod tests {
             }
         );
         assert_ne!(wired.id, entry_id(&image.id));
+    }
+
+    #[test]
+    fn thumbnail_messages_are_tagged_json_with_base64_png() {
+        let png = vec![0x89, b'P', b'N', b'G', 0, 255];
+
+        let response = Response::Thumbnail {
+            png: encode_png(&png),
+        };
+
+        assert_eq!(
+            serde_json::to_string(&Request::Thumbnail { id: "ab".into() }).unwrap(),
+            r#"{"type":"thumbnail","id":"ab"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&response).unwrap(),
+            r#"{"type":"thumbnail","png":"iVBORwD/"}"#
+        );
+        let Response::Thumbnail { png: encoded } = response else {
+            unreachable!();
+        };
+        assert_eq!(decode_png(&encoded).unwrap(), png);
+        assert!(decode_png("not base64!").is_err());
     }
 
     #[test]

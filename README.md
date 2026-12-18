@@ -87,13 +87,45 @@ the clipboard is cleared. Copying it again, including from the picker, restarts 
 | Path | Contents |
 |---|---|
 | `~/.config/clipboardx/config.toml` | Settings |
-| `~/.local/share/clipboardx/history.db` | History (permissions `0600`) |
-| `~/.local/share/clipboardx/images/` | Copied images as PNG plus 256 px thumbnails (directory `0700`, files `0600`); removed with their entry |
+| `~/.local/share/clipboardx/history.db` | Encrypted history (permissions `0600`) |
+| `~/.local/share/clipboardx/images/` | Copied images and 256 px thumbnails, encrypted (directory `0700`, files `0600`); removed with their entry |
 | `$XDG_RUNTIME_DIR/clipboardx/daemon.sock` | Daemon socket (permissions `0600`) |
+
+## Encryption
+
+The history is encrypted at rest with XChaCha20-Poly1305 and a random 256-bit key.
+
+**What is encrypted:** the text of every entry, and both files of every image (the full
+PNG and its thumbnail). Image files are named after a keyed hash, and the database stores
+a keyed hash instead of a plain fingerprint, so neither reveals what you copied.
+
+**What is not encrypted (metadata):** whether an entry is text or an image, when it was
+copied, the order of the entries, and an image's width, height and file size.
+
+**Where the key lives:** in your system keyring (Secret Service: GNOME Keyring, shown in
+the "Passwords and Keys" / "Contraseñas y claves" app) under the service `clipboardx`,
+account `history-encryption-key`. It is never written to a file. The daemon creates it
+the first time it starts and checks that the keyring really kept it before using it.
+The picker never needs the key: it asks the daemon for thumbnails over the socket.
+
+**Upgrading:** a history from an older clipboardx is encrypted automatically the first
+time the new daemon starts. If anything fails during that step the old history is left
+exactly as it was. The old unencrypted files are deleted, not overwritten, so their
+bytes can remain in free disk space until the filesystem reuses it (full-disk encryption
+covers that case).
+
+**If the keyring is unavailable** (not running, or locked and not unlocked) the daemon
+refuses to start and says so; it never falls back to an unencrypted history.
+
+**If the key is deleted** from the keyring, the history cannot be read anymore and the
+daemon refuses to start instead of creating a new key over it. To start over, stop the
+daemon and delete the history directory (`~/.local/share/clipboardx/`); a new key is used
+from then on.
 
 ## Privacy
 
-The history is stored in plain text, readable only by your user. Secrets are never stored
-(see [Secrets](#secrets)), but a password without a recognizable shape copied from a
-program that does not set the password manager hint is recorded like any other text.
-Encryption at rest is planned.
+The history is readable only by your user and encrypted at rest (see
+[Encryption](#encryption)); while the daemon runs, it is decrypted in its memory. Secrets
+are never stored (see [Secrets](#secrets)), but a password without a recognizable shape
+copied from a program that does not set the password manager hint is recorded like any
+other text.

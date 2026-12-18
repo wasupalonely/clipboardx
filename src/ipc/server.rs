@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use super::IpcError;
 use super::protocol::{
-    IO_TIMEOUT, MAX_REQUEST_BYTES, Request, Response, WireEntry, read_message, write_message,
+    IO_TIMEOUT, MAX_REQUEST_BYTES, Request, Response, WireEntry, encode_png, read_message,
+    write_message,
 };
 
 const SOCKET_DIR_MODE: u32 = 0o700;
@@ -18,6 +19,8 @@ const SOCKET_FILE_MODE: u32 = 0o600;
 pub(crate) trait DaemonBackend {
     fn list(&self, limit: usize) -> Result<Vec<WireEntry>, String>;
     fn copy(&self, id: &str) -> Result<(), String>;
+    /// The decrypted thumbnail PNG of the image entry `id`.
+    fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String>;
 }
 
 /// Answers one request using `backend`. Never fails: problems become `Response::Error`.
@@ -27,6 +30,9 @@ pub(crate) fn handle_request(request: Request, backend: &dyn DaemonBackend) -> R
             .list(limit)
             .map(|entries| Response::Entries { entries }),
         Request::Copy { id } => backend.copy(&id).map(|()| Response::Copied),
+        Request::Thumbnail { id } => backend.thumbnail(&id).map(|png| Response::Thumbnail {
+            png: encode_png(&png),
+        }),
     };
     outcome.unwrap_or_else(|message| Response::Error { message })
 }
@@ -168,6 +174,7 @@ impl Drop for SocketServer {
 pub(crate) mod tests {
     use super::*;
     use crate::ipc::protocol::tests::wire;
+    use std::collections::HashMap;
     use std::io::Cursor;
     use std::sync::{Arc, Mutex};
 
@@ -177,6 +184,8 @@ pub(crate) mod tests {
         pub(crate) entries: Vec<WireEntry>,
         pub(crate) copied: Mutex<Vec<String>>,
         pub(crate) fail_copies: bool,
+        /// Thumbnail PNGs by entry id.
+        pub(crate) thumbnails: HashMap<String, Vec<u8>>,
     }
 
     impl DaemonBackend for FakeBackend {
@@ -190,6 +199,13 @@ pub(crate) mod tests {
             }
             self.copied.lock().unwrap().push(id.to_owned());
             Ok(())
+        }
+
+        fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
+            self.thumbnails
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "that history entry is not an image".into())
         }
     }
 
@@ -242,6 +258,25 @@ pub(crate) mod tests {
 
         assert_eq!(response, Response::Copied);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["abc123"]);
+    }
+
+    #[test]
+    fn thumbnail_request_returns_the_png_base64_encoded_or_an_error() {
+        let backend = FakeBackend {
+            thumbnails: HashMap::from([("img".to_owned(), vec![1, 2, 3])]),
+            ..FakeBackend::default()
+        };
+
+        let found = handle_request(Request::Thumbnail { id: "img".into() }, &backend);
+        let missing = handle_request(Request::Thumbnail { id: "text".into() }, &backend);
+
+        assert_eq!(
+            found,
+            Response::Thumbnail {
+                png: encode_png(&[1, 2, 3])
+            }
+        );
+        assert!(matches!(missing, Response::Error { .. }));
     }
 
     #[test]

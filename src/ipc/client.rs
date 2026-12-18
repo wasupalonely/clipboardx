@@ -6,7 +6,8 @@ use std::path::Path;
 
 use super::IpcError;
 use super::protocol::{
-    IO_TIMEOUT, MAX_RESPONSE_BYTES, Request, Response, WireEntry, read_message, write_message,
+    IO_TIMEOUT, MAX_RESPONSE_BYTES, Request, Response, WireEntry, decode_png, read_message,
+    write_message,
 };
 
 /// Sends one request to the daemon and waits for its answer.
@@ -65,6 +66,17 @@ pub(crate) fn copy_entry(socket: &Path, id: &str) -> Result<(), IpcError> {
     }
 }
 
+/// Asks the daemon for the thumbnail PNG of the image entry `id`.
+pub(crate) fn fetch_thumbnail(socket: &Path, id: &str) -> Result<Vec<u8>, IpcError> {
+    match send_request(socket, &Request::Thumbnail { id: id.to_owned() })? {
+        Response::Thumbnail { png } => decode_png(&png).map_err(IpcError::Protocol),
+        Response::Error { message } => Err(IpcError::Daemon(message)),
+        unexpected => Err(IpcError::Protocol(format!(
+            "expected thumbnail, got {unexpected:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +94,26 @@ mod tests {
 
         assert_eq!(entries, vec![wire("first", 0), wire("second", 1)]);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["chosen-id"]);
+    }
+
+    #[test]
+    fn thumbnail_round_trips_over_the_socket() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        let png = vec![0x89, b'P', b'N', b'G', 13, 10, 0, 255];
+        spawn_server(
+            &socket,
+            FakeBackend {
+                thumbnails: std::collections::HashMap::from([("img".to_owned(), png.clone())]),
+                ..FakeBackend::default()
+            },
+        );
+
+        assert_eq!(fetch_thumbnail(&socket, "img").unwrap(), png);
+        assert!(matches!(
+            fetch_thumbnail(&socket, "text"),
+            Err(IpcError::Daemon(_))
+        ));
     }
 
     #[test]

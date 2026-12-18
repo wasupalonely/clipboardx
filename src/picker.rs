@@ -38,7 +38,7 @@ pub fn run() -> ExitCode {
 
     let mut state = PickerState::new(entries);
     let chosen_id = match ratatui::run(|terminal| {
-        let mut thumbnails = ThumbnailCache::new(paths::images_dir());
+        let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
         event_loop(terminal, &mut state, &mut thumbnails)
     }) {
         Ok(chosen_id) => chosen_id,
@@ -94,7 +94,7 @@ fn event_loop(
 ) -> io::Result<Option<String>> {
     loop {
         // Outside `draw`: the query writes escape codes and reads the reply from stdin.
-        if thumbnails.needs_graphics() && state.selected_image_id().is_some() {
+        if thumbnails.needs_graphics() && state.selected_image_entry_id().is_some() {
             thumbnails.set_graphics(detect_graphics());
         }
         terminal.draw(|frame| render(frame, state, thumbnails))?;

@@ -29,6 +29,7 @@ use crate::domain::recorder::Recorder;
 use crate::ipc::server::SocketServer;
 use crate::paths;
 use crate::storage::image_store::ImageStore;
+use crate::storage::key_store::KeyringKeySource;
 use crate::storage::sqlite_store::SqliteStore;
 
 /// The recorder wired to the real adapters: SQLite rows and on-disk image files.
@@ -58,18 +59,29 @@ fn load_config() -> Result<Config, String> {
     Ok(loaded.config)
 }
 
-fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, String> {
+/// Opens the encrypted history. Returns the recorder and a handle on the image files
+/// for the socket thread, which decrypts images to copy them or show thumbnails.
+fn open_recorder(
+    config: &Config,
+    images_dir: &Path,
+) -> Result<(DaemonRecorder, ImageStore), String> {
     let db_path = paths::history_db()
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
 
-    let store = SqliteStore::open(&db_path).map_err(|store_error| store_error.to_string())?;
-    let images = ImageStore::open(images_dir).map_err(|store_error| store_error.to_string())?;
+    // Fails closed: without the keyring there is no key, and the daemon refuses to
+    // start rather than read or write the history in plaintext.
+    let opened = SqliteStore::open(&db_path, images_dir, &KeyringKeySource)
+        .map_err(|store_error| format!("clipboardx: {store_error}"))?;
+    let images = opened.images.clone();
+    let store = opened.store;
+    let images_for_recorder = opened.images;
     let limits = SizeLimits {
         max_text_bytes: config.max_entry_bytes,
         max_image_bytes: config.max_image_bytes,
     };
-    let (mut recorder, removed) = Recorder::open(store, images, config.max_entries, limits)
-        .map_err(|recorder_error| recorder_error.to_string())?;
+    let (mut recorder, removed) =
+        Recorder::open(store, images_for_recorder, config.max_entries, limits)
+            .map_err(|recorder_error| recorder_error.to_string())?;
     recorder.set_secret_ttl(config.secret_ttl);
 
     println!(
@@ -91,7 +103,7 @@ fn open_recorder(config: &Config, images_dir: &Path) -> Result<DaemonRecorder, S
             );
         }
     }
-    Ok(recorder)
+    Ok((recorder, images))
 }
 
 /// The hint is an extra signal; without it secrets are still found by their patterns.
@@ -122,7 +134,8 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     let server = bind_socket()?;
     let images_dir = paths::images_dir()
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
-    let recorder: SharedRecorder = Arc::new(Mutex::new(open_recorder(&config, &images_dir)?));
+    let (recorder, images) = open_recorder(&config, &images_dir)?;
+    let recorder: SharedRecorder = Arc::new(Mutex::new(recorder));
 
     let open_clipboard = |purpose: &str| {
         Clipboard::new()
@@ -130,7 +143,7 @@ fn start() -> Result<Master<ClipboardWatcher>, String> {
     };
     let backend = HistoryBackend {
         recorder: Arc::clone(&recorder),
-        images_dir,
+        images,
         clipboard: Mutex::new(open_clipboard("serving copies")?),
     };
     let expiry_clipboard = open_clipboard("expiring secrets")?;

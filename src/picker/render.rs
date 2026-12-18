@@ -15,15 +15,19 @@ use ratatui_image::protocol::StatefulProtocol;
 use super::state::PickerState;
 use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
+use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
-use crate::storage::image_store::{decode_thumbnail, read_thumbnail};
+use crate::storage::image_store::decode_thumbnail;
 
 const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter copy · Ctrl+U clear · Esc quit ";
 
+/// Gets the thumbnail PNG of an image entry, by its wire id.
+pub(crate) type ThumbnailFetcher = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
+
 /// Decoded thumbnail of the highlighted image, kept between frames so moving the
-/// selection decodes each thumbnail once instead of on every redraw.
+/// selection fetches and decodes each thumbnail once instead of on every redraw.
 pub(crate) struct ThumbnailCache {
-    images_dir: Option<PathBuf>,
+    fetch: ThumbnailFetcher,
     /// Draws images with the best protocol the terminal supports (Kitty, Sixel,
     /// iTerm2), or with unicode half-blocks when it supports none.
     /// Detected lazily, the first time an image is about to be shown: the detection
@@ -33,19 +37,28 @@ pub(crate) struct ThumbnailCache {
 }
 
 impl ThumbnailCache {
-    pub fn new(images_dir: Option<PathBuf>) -> Self {
+    pub fn new(fetch: ThumbnailFetcher) -> Self {
         Self {
-            images_dir,
+            fetch,
             graphics: None,
             current: None,
         }
     }
 
+    /// Thumbnails come from the daemon, which holds the key to decrypt the image
+    /// files; the picker never reads the data directory.
+    pub fn over_ipc(socket: PathBuf) -> Self {
+        Self::new(Box::new(move |entry_id| {
+            client::fetch_thumbnail(&socket, entry_id)
+                .map_err(|fetch_error| fetch_error.to_string())
+        }))
+    }
+
     #[cfg(test)]
-    pub fn with_graphics(images_dir: Option<PathBuf>, graphics: Picker) -> Self {
+    pub fn with_graphics(fetch: ThumbnailFetcher, graphics: Picker) -> Self {
         Self {
             graphics: Some(graphics),
-            ..Self::new(images_dir)
+            ..Self::new(fetch)
         }
     }
 
@@ -57,12 +70,13 @@ impl ThumbnailCache {
         self.graphics = Some(graphics);
     }
 
-    /// The drawable thumbnail of `image_id`, or a short reason it cannot be shown.
-    pub fn thumbnail(&mut self, image_id: &str) -> Result<&mut StatefulProtocol, &str> {
-        let is_cached = matches!(&self.current, Some((cached_id, _)) if cached_id == image_id);
+    /// The drawable thumbnail of the image entry `entry_id`, or a short reason it
+    /// cannot be shown.
+    pub fn thumbnail(&mut self, entry_id: &str) -> Result<&mut StatefulProtocol, &str> {
+        let is_cached = matches!(&self.current, Some((cached_id, _)) if cached_id == entry_id);
         if !is_cached {
-            let loaded = self.load(image_id);
-            self.current = Some((image_id.to_owned(), loaded));
+            let loaded = self.load(entry_id);
+            self.current = Some((entry_id.to_owned(), loaded));
         }
         match &mut self.current {
             Some((_, Ok(protocol))) => Ok(protocol),
@@ -71,13 +85,9 @@ impl ThumbnailCache {
         }
     }
 
-    fn load(&self, image_id: &str) -> Result<StatefulProtocol, String> {
-        let images_dir = self
-            .images_dir
-            .as_deref()
-            .ok_or("thumbnail unavailable: data directory unknown")?;
-        let png = read_thumbnail(images_dir, image_id)
-            .map_err(|read_error| format!("thumbnail unavailable: {read_error}"))?;
+    fn load(&self, entry_id: &str) -> Result<StatefulProtocol, String> {
+        let png = (self.fetch)(entry_id)
+            .map_err(|fetch_error| format!("thumbnail unavailable: {fetch_error}"))?;
         let decoded = decode_thumbnail(&png)
             .map_err(|decode_error| format!("thumbnail unavailable: {decode_error}"))?;
         let graphics = self
@@ -166,9 +176,9 @@ fn render_preview(
     let block = Block::bordered().title(preview_title(entry, seconds_left));
     let inner_area = block.inner(area);
 
-    if let Some(image_id) = state.selected_image_id() {
+    if let Some(entry_id) = state.selected_image_entry_id() {
         frame.render_widget(block, area);
-        render_thumbnail(frame, thumbnails, image_id, inner_area);
+        render_thumbnail(frame, thumbnails, entry_id, inner_area);
         return;
     }
     let paragraph = Paragraph::new(entry.preview.as_str())
@@ -181,10 +191,10 @@ fn render_preview(
 fn render_thumbnail(
     frame: &mut Frame,
     thumbnails: &mut ThumbnailCache,
-    image_id: &str,
+    entry_id: &str,
     area: Rect,
 ) {
-    match thumbnails.thumbnail(image_id) {
+    match thumbnails.thumbnail(entry_id) {
         Ok(protocol) => frame.render_stateful_widget(StatefulImage::default(), area, protocol),
         Err(reason) => {
             let message = Paragraph::new(reason.to_owned())
@@ -326,10 +336,13 @@ mod tests {
         assert!(color_swatch(&entry).is_none());
     }
 
-    use crate::storage::image_store::{ImageStore, encode_image};
+    use crate::ipc::server::tests::{FakeBackend, socket_path, spawn_server};
+    use crate::storage::image_store::encode_image;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::fs;
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
 
     fn image_wire_entry(image_id: &str) -> WireEntry {
         WireEntry {
@@ -343,22 +356,32 @@ mod tests {
         }
     }
 
-    /// Stores a small striped image and returns the scratch dir, images dir and image id.
-    fn stored_image() -> (tempfile::TempDir, std::path::PathBuf, String) {
-        let scratch = tempfile::tempdir().unwrap();
-        let images_dir = scratch.path().join("images");
-        let store = ImageStore::open(&images_dir).unwrap();
+    /// Thumbnail PNG of a small striped image.
+    fn striped_thumbnail() -> Vec<u8> {
         let rgba = [[255, 0, 0, 255], [0, 0, 255, 255]]
             .iter()
             .flat_map(|pixel| pixel.repeat(40 * 10))
             .collect();
-        let encoded = encode_image(40, 20, rgba).unwrap();
-        store.write(&encoded).unwrap();
-        (scratch, images_dir, encoded.info.id)
+        encode_image(40, 20, rgba).unwrap().thumbnail_png
     }
 
-    fn halfblock_cache(images_dir: Option<std::path::PathBuf>) -> ThumbnailCache {
-        ThumbnailCache::with_graphics(images_dir, ratatui_image::picker::Picker::halfblocks())
+    /// A fetcher serving `png` for any id, counting how often it is asked.
+    fn counting_fetcher(png: Vec<u8>) -> (ThumbnailFetcher, Rc<Cell<usize>>) {
+        let calls = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&calls);
+        let fetcher: ThumbnailFetcher = Box::new(move |_entry_id| {
+            counted.set(counted.get() + 1);
+            Ok(png.clone())
+        });
+        (fetcher, calls)
+    }
+
+    fn failing_fetcher() -> ThumbnailFetcher {
+        Box::new(|_entry_id| Err("no history entry with that id".to_owned()))
+    }
+
+    fn halfblock_cache(fetch: ThumbnailFetcher) -> ThumbnailCache {
+        ThumbnailCache::with_graphics(fetch, ratatui_image::picker::Picker::halfblocks())
     }
 
     fn draw_to_text(state: &PickerState, thumbnails: &mut ThumbnailCache) -> String {
@@ -390,7 +413,7 @@ mod tests {
     #[test]
     fn secret_is_drawn_masked_with_its_key_icon_and_seconds_left() {
         let state = PickerState::new(vec![secret_wire_entry()]);
-        let mut cache = halfblock_cache(None);
+        let mut cache = halfblock_cache(failing_fetcher());
 
         let screen = draw_to_text(&state, &mut cache);
 
@@ -416,34 +439,36 @@ mod tests {
     }
 
     #[test]
-    fn thumbnail_cache_loads_once_and_reuses_the_decoded_image() {
-        let (_scratch, images_dir, image_id) = stored_image();
-        let mut cache = halfblock_cache(Some(images_dir.clone()));
+    fn thumbnail_cache_fetches_once_and_reuses_the_decoded_image() {
+        let (fetcher, calls) = counting_fetcher(striped_thumbnail());
+        let mut cache = halfblock_cache(fetcher);
 
-        assert!(cache.thumbnail(&image_id).is_ok());
-        fs::remove_dir_all(&images_dir).unwrap();
+        assert!(cache.thumbnail("wire-a").is_ok());
+        assert!(cache.thumbnail("wire-a").is_ok());
 
-        assert!(cache.thumbnail(&image_id).is_ok());
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
-    fn missing_thumbnail_or_unknown_data_dir_gives_a_message() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut cache = halfblock_cache(Some(scratch.path().join("images")));
-        let Err(missing) = cache.thumbnail(&"ab".repeat(32)) else {
+    fn failed_thumbnail_fetch_gives_a_message() {
+        let mut cache = halfblock_cache(failing_fetcher());
+
+        let Err(missing) = cache.thumbnail("wire-a") else {
             panic!("a missing thumbnail must not load");
         };
-        assert!(missing.contains("thumbnail unavailable"), "{missing}");
 
-        let mut no_dir = halfblock_cache(None);
-        assert!(no_dir.thumbnail(&"ab".repeat(32)).is_err());
+        assert!(missing.contains("thumbnail unavailable"), "{missing}");
+        assert!(
+            missing.contains("no history entry with that id"),
+            "{missing}"
+        );
     }
 
     #[test]
     fn image_preview_is_drawn_with_half_blocks_in_the_fallback() {
-        let (_scratch, images_dir, image_id) = stored_image();
-        let state = PickerState::new(vec![image_wire_entry(&image_id)]);
-        let mut cache = halfblock_cache(Some(images_dir));
+        let (fetcher, _calls) = counting_fetcher(striped_thumbnail());
+        let state = PickerState::new(vec![image_wire_entry(&"ab".repeat(32))]);
+        let mut cache = halfblock_cache(fetcher);
 
         let screen = draw_to_text(&state, &mut cache);
 
@@ -452,10 +477,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_thumbnail_is_shown_as_a_message_instead_of_crashing() {
+    fn picker_fetches_the_thumbnail_from_the_daemon_by_entry_id() {
         let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        let entry = image_wire_entry(&"ab".repeat(32));
+        spawn_server(
+            &socket,
+            FakeBackend {
+                thumbnails: HashMap::from([(entry.id.clone(), striped_thumbnail())]),
+                ..FakeBackend::default()
+            },
+        );
+        let state = PickerState::new(vec![entry]);
+        let mut cache = ThumbnailCache::over_ipc(socket);
+        cache.set_graphics(ratatui_image::picker::Picker::halfblocks());
+
+        let screen = draw_to_text(&state, &mut cache);
+
+        assert!(screen.contains('▀') || screen.contains('▄'), "{screen}");
+    }
+
+    #[test]
+    fn missing_thumbnail_is_shown_as_a_message_instead_of_crashing() {
         let state = PickerState::new(vec![image_wire_entry(&"cd".repeat(32))]);
-        let mut cache = halfblock_cache(Some(scratch.path().join("images")));
+        let mut cache = halfblock_cache(failing_fetcher());
 
         let screen = draw_to_text(&state, &mut cache);
 

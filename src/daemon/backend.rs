@@ -1,7 +1,6 @@
 //! Answers the picker's requests from the shared history.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -11,13 +10,14 @@ use super::{SharedRecorder, lock_recorder};
 use crate::domain::history::{EntryContent, ImageInfo};
 use crate::ipc::protocol::{WireEntry, content_id, wire_entry};
 use crate::ipc::server::DaemonBackend;
-use crate::storage::image_store::{DecodedImage, decode_png, read_full_image};
+use crate::storage::image_store::{DecodedImage, ImageStore, decode_png};
 
 /// Answers client requests from the shared history.
 pub(crate) struct HistoryBackend {
     pub(crate) recorder: SharedRecorder,
-    /// Where the full-resolution PNGs live, to put images back on the clipboard.
-    pub(crate) images_dir: PathBuf,
+    /// The encrypted image files: full PNGs to put images back on the clipboard, and
+    /// thumbnails for the picker, which never holds the key itself.
+    pub(crate) images: ImageStore,
     pub(crate) clipboard: Mutex<Clipboard>,
 }
 
@@ -34,27 +34,39 @@ impl DaemonBackend for HistoryBackend {
     }
 
     fn copy(&self, id: &str) -> Result<(), String> {
-        // Cloned so the history lock is released before any disk or clipboard work.
-        let content = lock_recorder(&self.recorder)
-            .history()
-            .iter()
-            .find(|entry| content_id(&entry.content) == id)
-            .map(|entry| entry.content.clone())
-            .ok_or("no history entry with that id; it may have been removed")?;
+        let content = self.find_content(id)?;
 
         // Setting the clipboard triggers the watcher, which moves this entry to the front:
         // images decode to the same pixels, so they hash to the same id and dedup too.
         match content {
             EntryContent::Text(text) => self.set_clipboard(|clipboard| clipboard.set_text(text)),
             EntryContent::Image(image) => {
-                let decoded = load_image_pixels(&self.images_dir, &image)?;
+                let decoded = load_image_pixels(&self.images, &image)?;
                 self.set_clipboard(|clipboard| clipboard.set_image(to_image_data(decoded)))
             }
+        }
+    }
+
+    fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String> {
+        // Text, and secrets in particular, have no thumbnail: nothing is decrypted for them.
+        match self.find_content(id)? {
+            EntryContent::Image(image) => load_thumbnail(&self.images, &image),
+            EntryContent::Text(_) => Err("that history entry is not an image".into()),
         }
     }
 }
 
 impl HistoryBackend {
+    /// Cloned so the history lock is released before any disk or clipboard work.
+    fn find_content(&self, id: &str) -> Result<EntryContent, String> {
+        lock_recorder(&self.recorder)
+            .history()
+            .iter()
+            .find(|entry| content_id(&entry.content) == id)
+            .map(|entry| entry.content.clone())
+            .ok_or_else(|| "no history entry with that id; it may have been removed".into())
+    }
+
     fn set_clipboard(
         &self,
         set: impl FnOnce(&mut Clipboard) -> Result<(), arboard::Error>,
@@ -67,11 +79,19 @@ impl HistoryBackend {
     }
 }
 
-/// Reads and decodes the stored full-resolution PNG of `image`.
-fn load_image_pixels(images_dir: &Path, image: &ImageInfo) -> Result<DecodedImage, String> {
-    let png = read_full_image(images_dir, &image.id)
+/// Reads, decrypts and decodes the stored full-resolution PNG of `image`.
+fn load_image_pixels(images: &ImageStore, image: &ImageInfo) -> Result<DecodedImage, String> {
+    let png = images
+        .read_full_image(&image.id)
         .map_err(|read_error| format!("cannot read stored image: {read_error}"))?;
     decode_png(&png).map_err(|decode_error| decode_error.to_string())
+}
+
+/// The decrypted thumbnail PNG of `image`, as sent to the picker.
+fn load_thumbnail(images: &ImageStore, image: &ImageInfo) -> Result<Vec<u8>, String> {
+    images
+        .read_thumbnail(&image.id)
+        .map_err(|read_error| format!("cannot read stored thumbnail: {read_error}"))
 }
 
 fn to_image_data(decoded: DecodedImage) -> ImageData<'static> {
@@ -85,18 +105,18 @@ fn to_image_data(decoded: DecodedImage) -> ImageData<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::image_store::{ImageStore, encode_image};
+    use crate::storage::image_store::encode_image;
+    use crate::storage::image_store::tests::test_cipher;
 
     #[test]
     fn stored_image_loads_back_to_its_original_pixels() {
         let scratch = tempfile::tempdir().unwrap();
-        let images_dir = scratch.path().join("images");
-        let store = ImageStore::open(&images_dir).unwrap();
+        let store = ImageStore::open(&scratch.path().join("images"), test_cipher()).unwrap();
         let rgba = [1, 2, 3, 255, 4, 5, 6, 128].repeat(3);
         let encoded = encode_image(3, 2, rgba.clone()).unwrap();
         store.write(&encoded).unwrap();
 
-        let image_data = to_image_data(load_image_pixels(&images_dir, &encoded.info).unwrap());
+        let image_data = to_image_data(load_image_pixels(&store, &encoded.info).unwrap());
 
         assert_eq!((image_data.width, image_data.height), (3, 2));
         assert_eq!(image_data.bytes.as_ref(), rgba.as_slice());
@@ -112,11 +132,31 @@ mod tests {
             png_bytes: 10,
         };
 
-        let load_error = load_image_pixels(scratch.path(), &image).unwrap_err();
+        let store = ImageStore::open(scratch.path(), test_cipher()).unwrap();
+
+        let load_error = load_image_pixels(&store, &image).unwrap_err();
+        let thumbnail_error = load_thumbnail(&store, &image).unwrap_err();
 
         assert!(
             load_error.starts_with("cannot read stored image"),
             "{load_error}"
+        );
+        assert!(
+            thumbnail_error.starts_with("cannot read stored thumbnail"),
+            "{thumbnail_error}"
+        );
+    }
+
+    #[test]
+    fn stored_thumbnail_is_served_decrypted() {
+        let scratch = tempfile::tempdir().unwrap();
+        let store = ImageStore::open(scratch.path(), test_cipher()).unwrap();
+        let encoded = encode_image(300, 100, vec![50; 300 * 100 * 4]).unwrap();
+        store.write(&encoded).unwrap();
+
+        assert_eq!(
+            load_thumbnail(&store, &encoded.info).unwrap(),
+            encoded.thumbnail_png
         );
     }
 }

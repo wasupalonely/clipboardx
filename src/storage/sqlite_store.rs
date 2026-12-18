@@ -1,32 +1,44 @@
 //! SQLite implementation of `HistoryStore`.
 //!
 //! Security notes:
+//! - Since schema v3 every entry's content is encrypted (see `crypto`), and the
+//!   `content_hash` column holds a keyed hash, so equal contents still deduplicate
+//!   while the plain hash of what you copied is not on disk. Metadata stays in clear:
+//!   kind, timestamps, order, image dimensions and sizes.
 //! - The database file is created with `0600` and its directory with `0700`, so other
-//!   users on the machine cannot read what you copied.
-//! - `secure_delete` overwrites removed entries with zeros, so trimmed clipboard
-//!   content does not linger inside the file.
+//!   users on the machine cannot read it at all.
+//! - `secure_delete` overwrites removed entries with zeros, so trimmed ciphertext
+//!   does not linger inside the file.
 //! - Known limit: SQLite's rollback journal (`history.db-journal`) briefly holds old page
-//!   images and is unlinked, not overwritten, so deleted text may survive in free disk
-//!   blocks. Encrypting entries at rest (planned) makes that residue unreadable.
+//!   images and is unlinked, not overwritten. Since v3 those pages hold ciphertext; only
+//!   the one-time migration from a plaintext v2 database can leave plaintext residue in
+//!   free disk blocks.
 
 use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 use crate::domain::history::{
-    ClipboardEntry, EntryContent, ImageInfo, from_unix_millis, to_unix_millis,
+    ClipboardEntry, EntryContent, ImageInfo, content_hash, from_unix_millis, image_content_hash,
+    to_unix_millis,
 };
 use crate::domain::recorder::{HistoryStore, Trimmed};
+use crate::storage::crypto::{Cipher, CryptoError, entry_aad};
+use crate::storage::image_store::ImageStore;
+use crate::storage::key_store::{KeyError, KeySource, resolve_key};
 
 /// Bump when the schema changes, and add the matching step to `migrate`.
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
+/// First schema whose rows hold ciphertext.
+const ENCRYPTED_SCHEMA_VERSION: i64 = 3;
 
 /// Permissions for every file holding clipboard data (database, images).
 pub(crate) const PRIVATE_FILE_MODE: u32 = 0o600;
@@ -38,10 +50,35 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub(crate) enum StoreError {
-    Io { path: PathBuf, source: io::Error },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
     Sqlite(rusqlite::Error),
-    UnsupportedSchema { found: i64, supported: i64 },
-    SymlinkRefused { path: PathBuf },
+    UnsupportedSchema {
+        found: i64,
+        supported: i64,
+    },
+    SymlinkRefused {
+        path: PathBuf,
+    },
+    /// The history key could not be obtained from the system keyring.
+    Key(KeyError),
+    /// A stored entry could not be encrypted or decrypted.
+    Crypto {
+        entry: String,
+        source: CryptoError,
+    },
+    /// A stored entry decrypted to something that is not a valid entry.
+    CorruptEntry {
+        entry: String,
+        reason: String,
+    },
+    /// The image files of an entry could not be encrypted during the migration.
+    ImageMigration {
+        image_id: String,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -61,6 +98,18 @@ impl fmt::Display for StoreError {
                 "refusing to use {} because it is a symbolic link",
                 path.display()
             ),
+            Self::Key(source) => write!(formatter, "{source}"),
+            Self::Crypto { entry, source } => {
+                write!(formatter, "history entry {entry}: {source}")
+            }
+            Self::CorruptEntry { entry, reason } => {
+                write!(formatter, "history entry {entry} is corrupt: {reason}")
+            }
+            Self::ImageMigration { image_id, source } => write!(
+                formatter,
+                "cannot encrypt the files of image {image_id}; the history was left \
+                 unencrypted and unchanged: {source}"
+            ),
         }
     }
 }
@@ -68,9 +117,13 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Io { source, .. } | Self::ImageMigration { source, .. } => Some(source),
             Self::Sqlite(source) => Some(source),
-            Self::UnsupportedSchema { .. } | Self::SymlinkRefused { .. } => None,
+            Self::Key(source) => Some(source),
+            Self::Crypto { source, .. } => Some(source),
+            Self::UnsupportedSchema { .. }
+            | Self::SymlinkRefused { .. }
+            | Self::CorruptEntry { .. } => None,
         }
     }
 }
@@ -83,20 +136,48 @@ impl From<rusqlite::Error> for StoreError {
 
 pub(crate) struct SqliteStore {
     connection: Connection,
+    cipher: Arc<Cipher>,
+}
+
+/// The history database and its image directory, sharing one key.
+pub(crate) struct OpenedHistory {
+    pub store: SqliteStore,
+    pub images: ImageStore,
 }
 
 impl SqliteStore {
-    /// Opens (or creates) the database at `path` with private file permissions.
-    pub fn open(path: &Path) -> Result<Self, StoreError> {
-        prepare_private_file(path)?;
+    /// Opens (or creates) the database at `db_path` with private file permissions,
+    /// takes its key from `keys`, and migrates older databases (and their image files
+    /// in `images_dir`) to the encrypted schema.
+    pub fn open(
+        db_path: &Path,
+        images_dir: &Path,
+        keys: &dyn KeySource,
+    ) -> Result<OpenedHistory, StoreError> {
+        prepare_private_file(db_path)?;
 
-        let mut connection = Connection::open(path)?;
+        let mut connection = Connection::open(db_path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "secure_delete", true)?;
         // Keep temporary tables and sorts in RAM instead of spilling clipboard data to /tmp.
         connection.pragma_update(None, "temp_store", "MEMORY")?;
-        migrate(&mut connection)?;
-        Ok(Self { connection })
+        let opened = migrate(&mut connection, images_dir, keys)?;
+        // The migration is already committed: a failed scrub must not make the now
+        // encrypted history look unusable. secure_delete already zeroed the dropped pages.
+        if opened.encrypted_plaintext_rows
+            && let Err(scrub_error) = scrub_free_pages(&connection)
+        {
+            eprintln!(
+                "clipboardx: warning: could not compact the history after encrypting it: {scrub_error}"
+            );
+        }
+        Ok(OpenedHistory {
+            store: Self {
+                connection,
+                cipher: opened.cipher,
+            },
+            images: opened.images,
+        })
     }
 }
 
@@ -153,7 +234,19 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
+/// What `migrate` hands back: the image store sharing the key, and whether plaintext
+/// rows were just encrypted (their old pages must then be scrubbed from the file).
+struct Migrated {
+    images: ImageStore,
+    cipher: Arc<Cipher>,
+    encrypted_plaintext_rows: bool,
+}
+
+fn migrate(
+    connection: &mut Connection,
+    images_dir: &Path,
+    keys: &dyn KeySource,
+) -> Result<Migrated, StoreError> {
     // IMMEDIATE takes the write lock before reading the version, so two daemons
     // starting at once cannot both decide to create the schema.
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -165,6 +258,13 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
+
+    // Decided before any change: a missing key over an encrypted database is fatal,
+    // and a new key is only created (and verified) for plaintext or empty histories.
+    let key = resolve_key(keys, found >= ENCRYPTED_SCHEMA_VERSION).map_err(StoreError::Key)?;
+    let cipher = Arc::new(Cipher::new(&key));
+    drop(key);
+    let images = ImageStore::open(images_dir, Arc::clone(&cipher))?;
 
     if found < 1 {
         // `recency` orders entries by when they were last copied; timestamps alone
@@ -193,9 +293,211 @@ fn migrate(connection: &mut Connection) -> Result<(), StoreError> {
              PRAGMA user_version = 2;",
         )?;
     }
-    // Dropping an uncommitted transaction rolls it back, so a failed step leaves no half schema.
-    transaction.commit()?;
+    let mut encrypted_plaintext_rows = false;
+    let mut migrated_image_ids = Vec::new();
+    if found < 3 {
+        let encryption = encrypt_to_v3(&transaction, &cipher, &images);
+        let migration = match encryption {
+            Ok(migration) => migration,
+            Err((migration_error, written_files)) => {
+                undo_written_files(&written_files);
+                return Err(migration_error);
+            }
+        };
+        if let Err(commit_error) = transaction.commit() {
+            undo_written_files(&migration.written_files);
+            return Err(commit_error.into());
+        }
+        encrypted_plaintext_rows = migration.row_count > 0;
+        migrated_image_ids = migration.image_ids;
+    } else {
+        // Dropping an uncommitted transaction rolls it back, so a failed step leaves no half schema.
+        transaction.commit()?;
+    }
+    remove_legacy_image_files(&images, &migrated_image_ids);
+    Ok(Migrated {
+        images,
+        cipher,
+        encrypted_plaintext_rows,
+    })
+}
+
+/// Rows and image files converted by `encrypt_to_v3`.
+struct V3Migration {
+    row_count: usize,
+    image_ids: Vec<String>,
+    written_files: Vec<PathBuf>,
+}
+
+/// A v2 row as read before encryption.
+struct PlainRow {
+    id: i64,
+    content: String,
+    copied_at_ms: i64,
+    recency: i64,
+    kind: String,
+    image_width: Option<i64>,
+    image_height: Option<i64>,
+    image_png_bytes: Option<i64>,
+}
+
+/// Schema v3: rebuilds `entries` with encrypted contents and keyed hashes, and writes
+/// every image's encrypted files under their new names, all before the caller commits.
+/// On failure the transaction is rolled back by the caller, so the database stays a
+/// valid v2, and the error carries the files already written so they can be removed.
+fn encrypt_to_v3(
+    transaction: &Transaction<'_>,
+    cipher: &Cipher,
+    images: &ImageStore,
+) -> Result<V3Migration, (StoreError, Vec<PathBuf>)> {
+    let mut migration = V3Migration {
+        row_count: 0,
+        image_ids: Vec::new(),
+        written_files: Vec::new(),
+    };
+    let outcome = encrypt_rows(transaction, cipher, images, &mut migration);
+    match outcome {
+        Ok(()) => Ok(migration),
+        Err(migration_error) => Err((migration_error, migration.written_files)),
+    }
+}
+
+fn encrypt_rows(
+    transaction: &Transaction<'_>,
+    cipher: &Cipher,
+    images: &ImageStore,
+    migration: &mut V3Migration,
+) -> Result<(), StoreError> {
+    let plain_rows = read_plain_rows(transaction)?;
+    transaction.execute_batch(
+        "CREATE TABLE entries_v3 (
+             id              INTEGER PRIMARY KEY,
+             content_hash    BLOB    NOT NULL UNIQUE,
+             content         BLOB    NOT NULL,
+             copied_at_ms    INTEGER NOT NULL,
+             recency         INTEGER NOT NULL,
+             kind            TEXT    NOT NULL CHECK (kind IN ('text', 'image')),
+             image_width     INTEGER,
+             image_height    INTEGER,
+             image_png_bytes INTEGER
+         );",
+    )?;
+    for row in &plain_rows {
+        // Recomputed from the content rather than trusted from the old column.
+        let plain_hash = match row.kind.as_str() {
+            KIND_IMAGE => image_content_hash(&row.content),
+            _ => content_hash(&row.content),
+        };
+        let entry_key = cipher.entry_key(&plain_hash);
+        let sealed = seal_content(cipher, &row.kind, &entry_key, &row.content, row.id)?;
+        transaction.execute(
+            "INSERT INTO entries_v3 (id, content_hash, content, copied_at_ms, recency,
+                                     kind, image_width, image_height, image_png_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.id,
+                entry_key.as_slice(),
+                sealed,
+                row.copied_at_ms,
+                row.recency,
+                row.kind,
+                row.image_width,
+                row.image_height,
+                row.image_png_bytes,
+            ],
+        )?;
+        if row.kind == KIND_IMAGE {
+            images
+                .encrypt_legacy_files(&row.content, &mut migration.written_files)
+                .map_err(|source| StoreError::ImageMigration {
+                    image_id: row.content.clone(),
+                    source,
+                })?;
+            migration.image_ids.push(row.content.clone());
+        }
+        migration.row_count += 1;
+    }
+    // Dropping the old table frees its pages; `secure_delete` zeroes them.
+    transaction.execute_batch(
+        "DROP TABLE entries;
+         ALTER TABLE entries_v3 RENAME TO entries;
+         CREATE INDEX entries_by_recency ON entries (recency DESC);
+         PRAGMA user_version = 3;",
+    )?;
     Ok(())
+}
+
+fn read_plain_rows(transaction: &Transaction<'_>) -> Result<Vec<PlainRow>, StoreError> {
+    let mut statement = transaction.prepare(
+        "SELECT id, content, copied_at_ms, recency, kind,
+                image_width, image_height, image_png_bytes
+         FROM entries",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(PlainRow {
+            id: row.get(0)?,
+            content: row.get(1)?,
+            copied_at_ms: row.get(2)?,
+            recency: row.get(3)?,
+            kind: row.get(4)?,
+            image_width: row.get(5)?,
+            image_height: row.get(6)?,
+            image_png_bytes: row.get(7)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Best effort after a failed migration: the encrypted copies are useless while the
+/// database stays v2, and the next start writes them again. A file that cannot be
+/// removed is harmless ciphertext, swept by the next orphan cleanup.
+fn undo_written_files(written_files: &[PathBuf]) {
+    for path in written_files {
+        if let Err(remove_error) = fs::remove_file(path) {
+            eprintln!(
+                "[ warn ] could not remove {} after a failed migration: {remove_error}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// After the encrypted rows are committed the plaintext files are no longer needed.
+/// A failure here is not fatal: the daemon's startup orphan cleanup deletes every
+/// file that is not an encrypted image file and reports what it could not remove.
+fn remove_legacy_image_files(images: &ImageStore, image_ids: &[String]) {
+    for image_id in image_ids {
+        if let Err(remove_error) = images.remove_legacy_files(image_id) {
+            eprintln!(
+                "[ warn ] could not delete the plaintext files of an image yet \
+                 (orphan cleanup will retry): {remove_error}"
+            );
+        }
+    }
+}
+
+/// Rewrites the database file so pages that held plaintext before the migration do
+/// not survive in it: the WAL (if one was ever used) is emptied, then VACUUM rebuilds
+/// the file from the live, encrypted rows only.
+fn scrub_free_pages(connection: &Connection) -> Result<(), StoreError> {
+    connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    connection.execute_batch("VACUUM")?;
+    Ok(())
+}
+
+fn seal_content(
+    cipher: &Cipher,
+    kind: &str,
+    entry_key: &[u8; 32],
+    content: &str,
+    row_id: i64,
+) -> Result<Vec<u8>, StoreError> {
+    cipher
+        .seal(content.as_bytes(), &entry_aad(kind, entry_key))
+        .map_err(|source| StoreError::Crypto {
+            entry: format!("#{row_id}"),
+            source,
+        })
 }
 
 /// SQLite integers are signed 64-bit; counts beyond that saturate.
@@ -203,50 +505,116 @@ fn to_sql_limit(count: usize) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX)
 }
 
-/// Reads one `entries` row selected as (kind, content, copied_at_ms, width, height, png_bytes).
-fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipboardEntry> {
-    let kind: String = row.get(0)?;
-    let content: String = row.get(1)?;
-    let entry_content = match kind.as_str() {
-        KIND_TEXT => EntryContent::Text(content),
-        KIND_IMAGE => EntryContent::Image(ImageInfo {
-            id: content,
-            width: row.get(3)?,
-            height: row.get(4)?,
-            png_bytes: usize::try_from(row.get::<_, i64>(5)?).map_err(|conversion_error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    5,
-                    rusqlite::types::Type::Integer,
-                    Box::new(conversion_error),
-                )
-            })?,
-        }),
-        unknown_kind => {
-            return Err(rusqlite::Error::FromSqlConversionFailure(
-                0,
-                rusqlite::types::Type::Text,
-                format!("unknown entry kind {unknown_kind:?}").into(),
-            ));
-        }
-    };
-    Ok(ClipboardEntry {
-        content: entry_content,
-        copied_at: from_unix_millis(row.get(2)?),
-        expires_at: None,
+/// An `entries` row as stored: content still encrypted.
+struct SealedRow {
+    id: i64,
+    kind: String,
+    entry_key: Vec<u8>,
+    sealed: Vec<u8>,
+    copied_at_ms: i64,
+    image_width: Option<u32>,
+    image_height: Option<u32>,
+    image_png_bytes: Option<i64>,
+}
+
+const SEALED_ROW_COLUMNS: &str = "id, kind, content_hash, content, copied_at_ms, \
+                                  image_width, image_height, image_png_bytes";
+
+fn sealed_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SealedRow> {
+    Ok(SealedRow {
+        id: row.get(0)?,
+        kind: row.get(1)?,
+        entry_key: row.get(2)?,
+        sealed: row.get(3)?,
+        copied_at_ms: row.get(4)?,
+        image_width: row.get(5)?,
+        image_height: row.get(6)?,
+        image_png_bytes: row.get(7)?,
     })
+}
+
+impl SealedRow {
+    fn label(&self) -> String {
+        format!("#{}", self.id)
+    }
+
+    fn corrupt(&self, reason: impl Into<String>) -> StoreError {
+        StoreError::CorruptEntry {
+            entry: self.label(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Decrypts the content; a failure names the row instead of returning garbage.
+    fn open_content(&self, cipher: &Cipher) -> Result<String, StoreError> {
+        let entry_key: [u8; 32] = self
+            .entry_key
+            .as_slice()
+            .try_into()
+            .map_err(|_| self.corrupt("its content hash is not 32 bytes"))?;
+        let plaintext = cipher
+            .open(&self.sealed, &entry_aad(&self.kind, &entry_key))
+            .map_err(|source| StoreError::Crypto {
+                entry: self.label(),
+                source,
+            })?;
+        String::from_utf8(plaintext).map_err(|_| self.corrupt("its content is not UTF-8"))
+    }
+
+    fn into_entry(self, cipher: &Cipher) -> Result<ClipboardEntry, StoreError> {
+        let content = self.open_content(cipher)?;
+        let entry_content = match self.kind.as_str() {
+            KIND_TEXT => EntryContent::Text(content),
+            KIND_IMAGE => EntryContent::Image(self.image_info(content)?),
+            unknown_kind => return Err(self.corrupt(format!("unknown kind {unknown_kind:?}"))),
+        };
+        Ok(ClipboardEntry {
+            content: entry_content,
+            copied_at: from_unix_millis(self.copied_at_ms),
+            expires_at: None,
+        })
+    }
+
+    fn image_info(&self, image_id: String) -> Result<ImageInfo, StoreError> {
+        let (Some(width), Some(height), Some(png_bytes)) =
+            (self.image_width, self.image_height, self.image_png_bytes)
+        else {
+            return Err(self.corrupt("an image entry without its dimensions"));
+        };
+        Ok(ImageInfo {
+            id: image_id,
+            width,
+            height,
+            png_bytes: usize::try_from(png_bytes)
+                .map_err(|_| self.corrupt("a negative image size"))?,
+        })
+    }
+}
+
+/// Rows still encrypted; `sql_after_from` filters and orders them using `?1` = `limit`.
+fn select_sealed_rows(
+    connection: &Connection,
+    sql_after_from: &str,
+    limit: i64,
+) -> Result<Vec<SealedRow>, StoreError> {
+    let sql = format!("SELECT {SEALED_ROW_COLUMNS} FROM entries {sql_after_from}");
+    let mut statement = connection.prepare(&sql)?;
+    let rows = statement.query_map([limit], sealed_row)?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
 impl HistoryStore for SqliteStore {
     type Error = StoreError;
 
     fn load_recent(&self, limit: usize) -> Result<Vec<ClipboardEntry>, StoreError> {
-        let mut statement = self.connection.prepare(
-            "SELECT kind, content, copied_at_ms, image_width, image_height, image_png_bytes
-             FROM entries ORDER BY recency DESC LIMIT ?1",
-        )?;
-        let rows = statement.query_map([to_sql_limit(limit)], entry_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(StoreError::from)
+        select_sealed_rows(
+            &self.connection,
+            "ORDER BY recency DESC LIMIT ?1",
+            to_sql_limit(limit),
+        )?
+        .into_iter()
+        .map(|row| row.into_entry(&self.cipher))
+        .collect()
     }
 
     fn save(&mut self, entry: &ClipboardEntry) -> Result<(), StoreError> {
@@ -254,6 +622,15 @@ impl HistoryStore for SqliteStore {
             EntryContent::Text(text) => (KIND_TEXT, text.as_str(), None),
             EntryContent::Image(image) => (KIND_IMAGE, image.id.as_str(), Some(image)),
         };
+        let entry_key = self.cipher.entry_key(&entry.content.hash());
+        let sealed = self
+            .cipher
+            .seal(content.as_bytes(), &entry_aad(kind, &entry_key))
+            .map_err(|source| StoreError::Crypto {
+                entry: "being saved".into(),
+                source,
+            })?;
+        // A duplicate keeps its stored ciphertext and only moves to the front.
         self.connection.execute(
             "INSERT INTO entries (content_hash, content, copied_at_ms, recency,
                                   kind, image_width, image_height, image_png_bytes)
@@ -263,8 +640,8 @@ impl HistoryStore for SqliteStore {
                  copied_at_ms = excluded.copied_at_ms,
                  recency      = excluded.recency",
             params![
-                entry.content.hash(),
-                content,
+                entry_key.as_slice(),
+                sealed,
                 to_unix_millis(entry.copied_at),
                 kind,
                 image.map(|image| image.width),
@@ -276,31 +653,34 @@ impl HistoryStore for SqliteStore {
     }
 
     fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, StoreError> {
+        let limit = to_sql_limit(max_entries);
         // One transaction so the reported image ids are exactly the rows deleted.
         let transaction = self.connection.transaction()?;
-        let image_ids = {
-            let mut statement = transaction.prepare(
-                "SELECT content FROM entries
-                 WHERE kind = 'image'
-                   AND id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
-            )?;
-            let rows = statement.query_map([to_sql_limit(max_entries)], |row| row.get(0))?;
-            rows.collect::<Result<Vec<String>, _>>()?
-        };
+        let image_rows = select_sealed_rows(
+            &transaction,
+            "WHERE kind = 'image'
+               AND id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
+            limit,
+        )?;
+        let image_ids = image_rows
+            .iter()
+            .map(|row| row.open_content(&self.cipher))
+            .collect::<Result<Vec<_>, _>>()?;
         let removed = transaction.execute(
             "DELETE FROM entries
              WHERE id NOT IN (SELECT id FROM entries ORDER BY recency DESC LIMIT ?1)",
-            [to_sql_limit(max_entries)],
+            [limit],
         )?;
         transaction.commit()?;
         Ok(Trimmed { removed, image_ids })
     }
 
     fn delete(&mut self, content_hash: &[u8; 32]) -> Result<(), StoreError> {
-        // `secure_delete` (set in `open`) zeroes the freed row, so the text does not linger.
+        // `secure_delete` (set in `open`) zeroes the freed row, so no ciphertext lingers.
+        let entry_key = self.cipher.entry_key(content_hash);
         self.connection.execute(
             "DELETE FROM entries WHERE content_hash = ?1",
-            [content_hash.as_slice()],
+            [entry_key.as_slice()],
         )?;
         Ok(())
     }
@@ -309,7 +689,50 @@ impl HistoryStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::crypto::MasterKey;
+    use crate::storage::crypto::tests::test_key;
+    use crate::storage::image_store::encode_image;
+    use crate::storage::key_store::tests::MemoryKeySource;
     use tempfile::TempDir;
+
+    fn images_dir_of(db_path: &Path) -> PathBuf {
+        db_path.with_file_name("images")
+    }
+
+    fn open_with(db_path: &Path, keys: &dyn KeySource) -> Result<OpenedHistory, StoreError> {
+        SqliteStore::open(db_path, &images_dir_of(db_path), keys)
+    }
+
+    /// Opens with the fixed test key, as if the keyring already held it.
+    fn open_at(db_path: &Path) -> Result<SqliteStore, StoreError> {
+        open_with(db_path, &MemoryKeySource::with_key(&test_key())).map(|opened| opened.store)
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// Every byte SQLite keeps for the database: the file plus any WAL or journal.
+    fn raw_database_bytes(db_path: &Path) -> Vec<u8> {
+        let mut bytes = fs::read(db_path).unwrap();
+        for suffix in ["-wal", "-journal"] {
+            let mut side_file = db_path.as_os_str().to_owned();
+            side_file.push(suffix);
+            if let Ok(side_bytes) = fs::read(PathBuf::from(side_file)) {
+                bytes.extend(side_bytes);
+            }
+        }
+        bytes
+    }
+
+    fn assert_not_on_disk(db_path: &Path, needle: &[u8], what: &str) {
+        assert!(
+            !contains(&raw_database_bytes(db_path), needle),
+            "{what} is readable in the database files"
+        );
+    }
 
     struct TestDb {
         // Kept alive so the directory is deleted only when the test ends.
@@ -399,13 +822,13 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_is_migrated_to_v2_keeping_text_entries() {
+    fn v1_database_is_migrated_to_v3_keeping_text_entries() {
         let db = test_db();
         create_v1_database(&db.path, &["old", "ñandú\nnew"]);
 
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
 
-        assert_eq!(user_version(&db.path), 2);
+        assert_eq!(user_version(&db.path), 3);
         let loaded = store.load_recent(10).unwrap();
         assert_eq!(contents(&loaded), vec!["ñandú\nnew", "old"]);
         assert_eq!(loaded[0].copied_at, UNIX_EPOCH + Duration::from_millis(10));
@@ -428,19 +851,325 @@ mod tests {
     }
 
     #[test]
-    fn new_database_is_created_at_schema_version_2() {
+    fn new_database_is_created_at_schema_version_3() {
         let db = test_db();
 
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
 
+        assert_eq!(user_version(&db.path), 3);
+    }
+
+    /// Adds the v2 columns to a v1 database, like clipboardx 0.2 did, then stores
+    /// `images` as image rows with their plaintext PNG files under the old names.
+    fn create_v2_database(
+        path: &Path,
+        texts_newest_last: &[&str],
+        images: &[&EncodedImageFixture],
+    ) {
+        create_v1_database(path, texts_newest_last);
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch(
+                "ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'text'
+                     CHECK (kind IN ('text', 'image'));
+                 ALTER TABLE entries ADD COLUMN image_width     INTEGER;
+                 ALTER TABLE entries ADD COLUMN image_height    INTEGER;
+                 ALTER TABLE entries ADD COLUMN image_png_bytes INTEGER;
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        let images_dir = images_dir_of(path);
+        fs::create_dir_all(&images_dir).unwrap();
+        for (offset, image) in images.iter().enumerate() {
+            let recency = (texts_newest_last.len() + offset) as i64 + 1;
+            connection
+                .execute(
+                    "INSERT INTO entries (content_hash, content, copied_at_ms, recency,
+                                          kind, image_width, image_height, image_png_bytes)
+                     VALUES (?1, ?2, ?3, ?4, 'image', ?5, ?6, ?7)",
+                    params![
+                        image_content_hash(&image.encoded.info.id),
+                        image.encoded.info.id,
+                        recency * 10,
+                        recency,
+                        image.encoded.info.width,
+                        image.encoded.info.height,
+                        image.encoded.info.png_bytes as i64,
+                    ],
+                )
+                .unwrap();
+            fs::write(image.legacy_full(&images_dir), &image.encoded.png).unwrap();
+            fs::write(
+                image.legacy_thumbnail(&images_dir),
+                &image.encoded.thumbnail_png,
+            )
+            .unwrap();
+        }
+    }
+
+    struct EncodedImageFixture {
+        encoded: crate::domain::history::EncodedImage,
+    }
+
+    impl EncodedImageFixture {
+        fn new(shade: u8) -> Self {
+            let rgba = [shade, 10, 200, 255].repeat(30 * 20);
+            Self {
+                encoded: encode_image(30, 20, rgba).unwrap(),
+            }
+        }
+
+        fn legacy_full(&self, images_dir: &Path) -> PathBuf {
+            images_dir.join(format!("{}.png", self.encoded.info.id))
+        }
+
+        fn legacy_thumbnail(&self, images_dir: &Path) -> PathBuf {
+            images_dir.join(format!("{}.thumb.png", self.encoded.info.id))
+        }
+    }
+
+    const TEXT_MARKER: &str = "PLAINTEXT-MARKER-v2-9c41";
+
+    #[test]
+    fn v2_database_with_text_and_images_migrates_to_v3_keeping_everything_encrypted() {
+        let db = test_db();
+        let image = EncodedImageFixture::new(1);
+        create_v2_database(&db.path, &["older", TEXT_MARKER], &[&image]);
+        let images_dir = images_dir_of(&db.path);
+
+        let opened = open_with(&db.path, &MemoryKeySource::with_key(&test_key())).unwrap();
+
+        assert_eq!(user_version(&db.path), 3);
+        let loaded = opened.store.load_recent(10).unwrap();
+        assert_eq!(
+            contents(&loaded),
+            vec![
+                format!("image:{}", image.encoded.info.id),
+                TEXT_MARKER.into(),
+                "older".into()
+            ]
+        );
+        assert_eq!(
+            loaded[0].content,
+            EntryContent::Image(image.encoded.info.clone())
+        );
+        assert_eq!(loaded[1].copied_at, UNIX_EPOCH + Duration::from_millis(10));
+        let image_id = &image.encoded.info.id;
+        assert_eq!(
+            opened.images.read_full_image(image_id).unwrap(),
+            image.encoded.png
+        );
+        assert_eq!(
+            opened.images.read_thumbnail(image_id).unwrap(),
+            image.encoded.thumbnail_png
+        );
+        assert!(!image.legacy_full(&images_dir).exists());
+        assert!(!image.legacy_thumbnail(&images_dir).exists());
+        for dir_entry in fs::read_dir(&images_dir).unwrap() {
+            let path = dir_entry.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !contains(&bytes, b"\x89PNG"),
+                "{} holds a PNG",
+                path.display()
+            );
+            assert!(!path.to_string_lossy().contains(image_id.as_str()));
+        }
+        // VACUUM rebuilt the file: no free page that held plaintext is left in it.
+        let free_pages: i64 = Connection::open(&db.path)
+            .unwrap()
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(free_pages, 0);
+        assert_not_on_disk(&db.path, TEXT_MARKER.as_bytes(), "migrated text");
+        assert_not_on_disk(
+            &db.path,
+            &content_hash(TEXT_MARKER),
+            "the unkeyed text hash",
+        );
+        assert_not_on_disk(&db.path, image_id.as_bytes(), "the image id");
+        assert_not_on_disk(
+            &db.path,
+            &image_content_hash(image_id),
+            "the unkeyed image hash",
+        );
+    }
+
+    #[test]
+    fn migrated_history_cannot_be_read_with_another_key() {
+        let db = test_db();
+        create_v2_database(&db.path, &["only text"], &[]);
+        open_at(&db.path).unwrap();
+
+        let other_key = MasterKey::from_bytes([42; 32]);
+        let reopened = open_with(&db.path, &MemoryKeySource::with_key(&other_key)).unwrap();
+        let load_error = reopened.store.load_recent(10).unwrap_err();
+
+        assert!(matches!(load_error, StoreError::Crypto { .. }));
+        assert_eq!(
+            load_error.to_string(),
+            "history entry #1: decryption failed (wrong key, or the data was modified or moved)"
+        );
+    }
+
+    #[test]
+    fn failed_migration_leaves_a_valid_v2_database_and_plaintext_files_untouched() {
+        let db = test_db();
+        let readable = EncodedImageFixture::new(1);
+        let broken = EncodedImageFixture::new(2);
+        create_v2_database(&db.path, &[TEXT_MARKER], &[&readable, &broken]);
+        let images_dir = images_dir_of(&db.path);
+        // Injected failure: the second image's file cannot be read as a regular file.
+        fs::remove_file(broken.legacy_full(&images_dir)).unwrap();
+        fs::create_dir(broken.legacy_full(&images_dir)).unwrap();
+
+        let open_error = open_at(&db.path).err().unwrap();
+
+        assert!(
+            matches!(open_error, StoreError::ImageMigration { .. }),
+            "{open_error}"
+        );
         assert_eq!(user_version(&db.path), 2);
+        let raw = Connection::open(&db.path).unwrap();
+        let stored_text: String = raw
+            .query_row(
+                "SELECT content FROM entries WHERE kind = 'text'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_text, TEXT_MARKER);
+        let row_count: i64 = raw
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(row_count, 3);
+        assert_eq!(
+            fs::read(readable.legacy_full(&images_dir)).unwrap(),
+            readable.encoded.png
+        );
+        assert_eq!(
+            fs::read(readable.legacy_thumbnail(&images_dir)).unwrap(),
+            readable.encoded.thumbnail_png
+        );
+        let leftover_encrypted = fs::read_dir(&images_dir)
+            .unwrap()
+            .filter(|dir_entry| {
+                dir_entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".enc")
+            })
+            .count();
+        assert_eq!(leftover_encrypted, 0);
+    }
+
+    #[test]
+    fn encrypted_database_without_its_key_is_refused_and_no_key_is_created() {
+        let db = test_db();
+        open_at(&db.path).unwrap();
+        let empty_keyring = MemoryKeySource::default();
+
+        let open_error = open_with(&db.path, &empty_keyring).err().unwrap();
+
+        assert!(
+            matches!(open_error, StoreError::Key(KeyError::Missing)),
+            "{open_error}"
+        );
+        assert!(empty_keyring.stored_key().is_none());
+    }
+
+    #[test]
+    fn unavailable_keyring_stops_before_touching_a_plaintext_database() {
+        let db = test_db();
+        create_v2_database(&db.path, &[TEXT_MARKER], &[]);
+        let locked = MemoryKeySource {
+            fail_load: true,
+            ..MemoryKeySource::default()
+        };
+
+        let open_error = open_with(&db.path, &locked).err().unwrap();
+
+        assert!(matches!(
+            open_error,
+            StoreError::Key(KeyError::Unavailable(_))
+        ));
+        assert!(open_error.to_string().contains("system keyring"));
+        assert_eq!(user_version(&db.path), 2);
+    }
+
+    #[test]
+    fn first_start_generates_and_stores_a_key_that_reopens_the_history() {
+        let db = test_db();
+        let keyring = MemoryKeySource::default();
+        {
+            let mut opened = open_with(&db.path, &keyring).unwrap();
+            opened.store.save(&entry_at("kept", 1)).unwrap();
+        }
+
+        assert!(keyring.stored_key().is_some());
+        let reopened = open_with(&db.path, &keyring).unwrap();
+        assert_eq!(
+            contents(&reopened.store.load_recent(10).unwrap()),
+            vec!["kept"]
+        );
+    }
+
+    #[test]
+    fn saved_entries_are_encrypted_and_their_plain_hash_is_not_on_disk() {
+        let db = test_db();
+        let image_id = "ef".repeat(32);
+        {
+            let mut store = open_at(&db.path).unwrap();
+            store.save(&entry_at(TEXT_MARKER, 1)).unwrap();
+            store.save(&image_entry_at(&image_id, 2)).unwrap();
+        }
+
+        assert_not_on_disk(&db.path, TEXT_MARKER.as_bytes(), "saved text");
+        assert_not_on_disk(
+            &db.path,
+            &content_hash(TEXT_MARKER),
+            "the unkeyed text hash",
+        );
+        assert_not_on_disk(&db.path, image_id.as_bytes(), "the image id");
+        assert_not_on_disk(
+            &db.path,
+            &image_content_hash(&image_id),
+            "the unkeyed image hash",
+        );
+    }
+
+    #[test]
+    fn rows_swapped_between_entries_fail_to_decrypt_instead_of_returning_the_wrong_text() {
+        let db = test_db();
+        {
+            let mut store = open_at(&db.path).unwrap();
+            store.save(&entry_at("first", 1)).unwrap();
+            store.save(&entry_at("second", 2)).unwrap();
+        }
+        Connection::open(&db.path)
+            .unwrap()
+            .execute(
+                "UPDATE entries SET content = (SELECT content FROM entries WHERE id = 2)
+                 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+
+        let load_error = open_at(&db.path).unwrap().load_recent(10).unwrap_err();
+
+        assert!(
+            load_error.to_string().starts_with("history entry #1:"),
+            "{load_error}"
+        );
     }
 
     #[test]
     fn image_entries_round_trip_and_deduplicate() {
         let db = test_db();
         let image_id = "ab".repeat(32);
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
 
         store.save(&image_entry_at(&image_id, 1)).unwrap();
         store.save(&entry_at("text", 2)).unwrap();
@@ -455,7 +1184,7 @@ mod tests {
     fn text_equal_to_an_image_id_is_a_separate_entry() {
         let db = test_db();
         let image_id = "cd".repeat(32);
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
 
         store.save(&image_entry_at(&image_id, 1)).unwrap();
         store.save(&entry_at(&image_id, 2)).unwrap();
@@ -471,7 +1200,7 @@ mod tests {
         let db = test_db();
         let removed_image = "01".repeat(32);
         let kept_image = "02".repeat(32);
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
         store.save(&image_entry_at(&removed_image, 1)).unwrap();
         store.save(&entry_at("old text", 2)).unwrap();
         store.save(&image_entry_at(&kept_image, 3)).unwrap();
@@ -493,7 +1222,7 @@ mod tests {
     #[test]
     fn saved_entries_load_newest_first() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
 
         store.save(&entry_at("first", 1)).unwrap();
         store.save(&entry_at("second", 2)).unwrap();
@@ -507,7 +1236,7 @@ mod tests {
     #[test]
     fn saving_duplicate_moves_it_to_front_without_new_row() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
         store.save(&entry_at("a", 1)).unwrap();
         store.save(&entry_at("b", 2)).unwrap();
 
@@ -521,7 +1250,7 @@ mod tests {
     #[test]
     fn order_follows_save_order_even_with_identical_timestamps() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
 
         store.save(&entry_at("x", 5)).unwrap();
         store.save(&entry_at("y", 5)).unwrap();
@@ -533,7 +1262,7 @@ mod tests {
     #[test]
     fn load_recent_respects_limit() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
         for (index, content) in ["a", "b", "c"].iter().enumerate() {
             store.save(&entry_at(content, index as u64)).unwrap();
         }
@@ -544,7 +1273,7 @@ mod tests {
     #[test]
     fn trim_to_keeps_most_recent_and_reports_removed_count() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
         for (index, content) in ["a", "b", "c", "d"].iter().enumerate() {
             store.save(&entry_at(content, index as u64)).unwrap();
         }
@@ -559,11 +1288,11 @@ mod tests {
     fn entries_survive_reopening_the_database() {
         let db = test_db();
         {
-            let mut store = SqliteStore::open(&db.path).unwrap();
+            let mut store = open_at(&db.path).unwrap();
             store.save(&entry_at("persisted", 7)).unwrap();
         }
 
-        let reopened = SqliteStore::open(&db.path).unwrap();
+        let reopened = open_at(&db.path).unwrap();
 
         assert_eq!(
             reopened.load_recent(10).unwrap(),
@@ -574,7 +1303,7 @@ mod tests {
     #[test]
     fn unicode_and_multiline_content_round_trips_exactly() {
         let db = test_db();
-        let mut store = SqliteStore::open(&db.path).unwrap();
+        let mut store = open_at(&db.path).unwrap();
         let content = "ñandú 🦀\nline two\t\"quoted\"";
 
         store.save(&entry_at(content, 1)).unwrap();
@@ -586,7 +1315,7 @@ mod tests {
     fn new_database_is_private_to_the_user() {
         let db = test_db();
 
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
 
         assert_eq!(mode_of(&db.path), 0o600);
         assert_eq!(mode_of(db.path.parent().unwrap()), 0o700);
@@ -595,10 +1324,10 @@ mod tests {
     #[test]
     fn existing_database_with_loose_permissions_is_tightened() {
         let db = test_db();
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
         fs::set_permissions(&db.path, fs::Permissions::from_mode(0o644)).unwrap();
 
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
 
         assert_eq!(mode_of(&db.path), 0o600);
     }
@@ -613,7 +1342,7 @@ mod tests {
         fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&victim, &db.path).unwrap();
 
-        assert!(SqliteStore::open(&db.path).is_err());
+        assert!(open_at(&db.path).is_err());
 
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
         assert_eq!(mode_of(&victim), 0o644);
@@ -628,7 +1357,7 @@ mod tests {
         fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&real_dir, parent).unwrap();
 
-        let open_error = SqliteStore::open(&db.path).err().unwrap();
+        let open_error = open_at(&db.path).err().unwrap();
 
         assert!(matches!(open_error, StoreError::SymlinkRefused { .. }));
         assert_eq!(mode_of(&real_dir), 0o755);
@@ -647,7 +1376,7 @@ mod tests {
                     let barrier = barrier.clone();
                     std::thread::spawn(move || {
                         barrier.wait();
-                        SqliteStore::open(&path).map(|_| ())
+                        open_at(&path).map(|_| ())
                     })
                 })
                 .collect();
@@ -665,7 +1394,7 @@ mod tests {
     #[test]
     fn new_database_records_current_schema_version() {
         let db = test_db();
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
 
         let raw = Connection::open(&db.path).unwrap();
         let version: i64 = raw
@@ -678,13 +1407,13 @@ mod tests {
     #[test]
     fn database_from_newer_version_is_rejected() {
         let db = test_db();
-        SqliteStore::open(&db.path).unwrap();
+        open_at(&db.path).unwrap();
         Connection::open(&db.path)
             .unwrap()
             .pragma_update(None, "user_version", 99)
             .unwrap();
 
-        let open_error = SqliteStore::open(&db.path).err().unwrap();
+        let open_error = open_at(&db.path).err().unwrap();
 
         assert!(matches!(
             open_error,
@@ -697,7 +1426,7 @@ mod tests {
         let db = test_db();
         let secret = "SECRET-MARKER-7f3a9c";
         {
-            let mut store = SqliteStore::open(&db.path).unwrap();
+            let mut store = open_at(&db.path).unwrap();
             store.save(&entry_at(secret, 1)).unwrap();
             store.save(&entry_at("harmless", 2)).unwrap();
             store.trim_to(1).unwrap();
@@ -719,7 +1448,7 @@ mod tests {
         let db = test_db();
         let secret = "SECRET-MARKER-delete-4b1e";
         {
-            let mut store = SqliteStore::open(&db.path).unwrap();
+            let mut store = open_at(&db.path).unwrap();
             store.save(&entry_at(secret, 1)).unwrap();
             store.save(&entry_at("harmless", 2)).unwrap();
 
