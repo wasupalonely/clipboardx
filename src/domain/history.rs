@@ -261,6 +261,9 @@ impl History {
     pub fn set_newest_expiry(&mut self, expires_at: SystemTime) {
         if let Some(newest) = self.entries.front_mut() {
             newest.expires_at = Some(expires_at);
+            // A pinned value copied again as a secret becomes a secret, and secrets
+            // are never pinned.
+            newest.pinned = false;
         }
     }
 

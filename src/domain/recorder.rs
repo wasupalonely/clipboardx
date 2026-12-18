@@ -566,6 +566,24 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_value_copied_again_as_a_secret_loses_its_pin() {
+        let mut recorder = secret_recorder(FakeStore::default());
+        recorder.record("plainvalue".into()).unwrap();
+        recorder
+            .set_pinned(&EntryContent::Text("plainvalue".into()), true)
+            .unwrap();
+
+        recorder
+            .record_text("plainvalue".into(), true, at_second(1))
+            .unwrap();
+
+        let newest = recorder.history().newest().unwrap();
+        assert!(newest.is_secret());
+        assert!(!newest.pinned);
+        assert!(recorder.store.contents().is_empty());
+    }
+
+    #[test]
     fn open_restores_pinned_entries_beyond_capacity() {
         let mut store = FakeStore::with_contents(&["n1", "n2", "p"]);
         store.entries[2].pinned = true;
