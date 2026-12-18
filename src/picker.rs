@@ -37,21 +37,21 @@ pub fn run() -> ExitCode {
     }
 
     let mut state = PickerState::new(entries);
-    let chosen_id = match ratatui::run(|terminal| {
+    let chosen = match ratatui::run(|terminal| {
         let mut thumbnails = ThumbnailCache::over_ipc(socket.clone());
         event_loop(terminal, &mut state, &mut thumbnails)
     }) {
-        Ok(chosen_id) => chosen_id,
+        Ok(chosen) => chosen,
         Err(terminal_error) => {
             eprintln!("terminal error: {terminal_error}");
             return ExitCode::FAILURE;
         }
     };
 
-    let Some(chosen_id) = chosen_id else {
+    let Some(Choice { id, paste }) = chosen else {
         return ExitCode::SUCCESS;
     };
-    match client::copy_entry(&socket, &chosen_id) {
+    match client::copy_entry(&socket, &id, paste) {
         Ok(()) => {
             eprintln!("copied to clipboard");
             ExitCode::SUCCESS
@@ -84,14 +84,20 @@ fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
     graphics_terminal || !is_set("VTE_VERSION")
 }
 
-/// Returns the chosen entry id, or `None` if the user quit.
 const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The entry the user picked and whether to paste it after copying.
+struct Choice {
+    id: String,
+    paste: bool,
+}
+
+/// Returns the user's choice, or `None` if the user quit.
 fn event_loop(
     terminal: &mut DefaultTerminal,
     state: &mut PickerState,
     thumbnails: &mut ThumbnailCache,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<Choice>> {
     loop {
         // Outside `draw`: the query writes escape codes and reads the reply from stdin.
         if thumbnails.needs_graphics() && state.selected_image_entry_id().is_some() {
@@ -113,7 +119,7 @@ fn event_loop(
         match state.handle_key(key) {
             PickerAction::Continue => {}
             PickerAction::Quit => return Ok(None),
-            PickerAction::Choose(id) => return Ok(Some(id)),
+            PickerAction::Choose { id, paste } => return Ok(Some(Choice { id, paste })),
         }
     }
 }

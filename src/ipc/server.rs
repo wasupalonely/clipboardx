@@ -19,6 +19,10 @@ const SOCKET_FILE_MODE: u32 = 0o600;
 pub(crate) trait DaemonBackend {
     fn list(&self, limit: usize) -> Result<Vec<WireEntry>, String>;
     fn copy(&self, id: &str) -> Result<(), String>;
+    /// Starts pasting the clipboard into the window that gets the focus once the
+    /// picker's window closes. Returns as soon as the paste is scheduled, because the
+    /// picker's window only closes after the picker receives the response.
+    fn paste_into_previous_window(&self) -> Result<(), String>;
     /// The decrypted thumbnail PNG of the image entry `id`.
     fn thumbnail(&self, id: &str) -> Result<Vec<u8>, String>;
 }
@@ -29,12 +33,25 @@ pub(crate) fn handle_request(request: Request, backend: &dyn DaemonBackend) -> R
         Request::List { limit } => backend
             .list(limit)
             .map(|entries| Response::Entries { entries }),
-        Request::Copy { id } => backend.copy(&id).map(|()| Response::Copied),
+        Request::Copy { id, paste } => backend
+            .copy(&id)
+            .and_then(|()| paste_if_requested(paste, backend))
+            .map(|()| Response::Copied),
         Request::Thumbnail { id } => backend.thumbnail(&id).map(|png| Response::Thumbnail {
             png: encode_png(&png),
         }),
     };
     outcome.unwrap_or_else(|message| Response::Error { message })
+}
+
+/// The copy already succeeded, so a paste failure says so: the user can still paste by hand.
+fn paste_if_requested(paste: bool, backend: &dyn DaemonBackend) -> Result<(), String> {
+    if !paste {
+        return Ok(());
+    }
+    backend
+        .paste_into_previous_window()
+        .map_err(|paste_error| format!("copied to the clipboard, but cannot paste: {paste_error}"))
 }
 
 /// Reads one request line from `reader`, answers it on `writer`.
@@ -184,6 +201,9 @@ pub(crate) mod tests {
         pub(crate) entries: Vec<WireEntry>,
         pub(crate) copied: Mutex<Vec<String>>,
         pub(crate) fail_copies: bool,
+        /// How many times a paste into the previous window was requested.
+        pub(crate) pastes: Mutex<usize>,
+        pub(crate) fail_pastes: bool,
         /// Thumbnail PNGs by entry id.
         pub(crate) thumbnails: HashMap<String, Vec<u8>>,
     }
@@ -198,6 +218,14 @@ pub(crate) mod tests {
                 return Err("clipboard unavailable".into());
             }
             self.copied.lock().unwrap().push(id.to_owned());
+            Ok(())
+        }
+
+        fn paste_into_previous_window(&self) -> Result<(), String> {
+            if self.fail_pastes {
+                return Err("no XTEST extension".into());
+            }
+            *self.pastes.lock().unwrap() += 1;
             Ok(())
         }
 
@@ -252,12 +280,74 @@ pub(crate) mod tests {
         let response = handle_request(
             Request::Copy {
                 id: "abc123".into(),
+                paste: false,
             },
             &backend,
         );
 
         assert_eq!(response, Response::Copied);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["abc123"]);
+        assert_eq!(*backend.pastes.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn copy_request_with_paste_copies_then_pastes() {
+        let backend = FakeBackend::default();
+
+        let response = handle_request(
+            Request::Copy {
+                id: "abc123".into(),
+                paste: true,
+            },
+            &backend,
+        );
+
+        assert_eq!(response, Response::Copied);
+        assert_eq!(*backend.copied.lock().unwrap(), vec!["abc123"]);
+        assert_eq!(*backend.pastes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_paste_reports_that_the_entry_was_still_copied() {
+        let backend = FakeBackend {
+            fail_pastes: true,
+            ..FakeBackend::default()
+        };
+
+        let response = handle_request(
+            Request::Copy {
+                id: "abc123".into(),
+                paste: true,
+            },
+            &backend,
+        );
+
+        assert_eq!(
+            response,
+            Response::Error {
+                message: "copied to the clipboard, but cannot paste: no XTEST extension".into()
+            }
+        );
+        assert_eq!(*backend.copied.lock().unwrap(), vec!["abc123"]);
+    }
+
+    #[test]
+    fn failed_copy_never_pastes() {
+        let backend = FakeBackend {
+            fail_copies: true,
+            ..FakeBackend::default()
+        };
+
+        let response = handle_request(
+            Request::Copy {
+                id: "abc123".into(),
+                paste: true,
+            },
+            &backend,
+        );
+
+        assert!(matches!(response, Response::Error { .. }));
+        assert_eq!(*backend.pastes.lock().unwrap(), 0);
     }
 
     #[test]
@@ -286,7 +376,13 @@ pub(crate) mod tests {
             ..FakeBackend::default()
         };
 
-        let response = handle_request(Request::Copy { id: "x".into() }, &backend);
+        let response = handle_request(
+            Request::Copy {
+                id: "x".into(),
+                paste: false,
+            },
+            &backend,
+        );
 
         assert_eq!(
             response,

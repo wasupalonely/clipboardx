@@ -28,7 +28,22 @@ excludes entries containing it. An all-lowercase query ignores case; any upperca
 makes it case-sensitive. Search looks at the first 1 KB of each entry.
 
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
-entry back to the clipboard, `Ctrl+U` to clear the search, `Esc` to quit. Then paste with `Ctrl+V`.
+entry and paste it, `Alt+Enter` to only copy it, `Ctrl+U` to clear the search, `Esc` to quit.
+
+### How `Enter` pastes
+
+`Enter` puts the entry on the clipboard and then pastes it into the window you were using
+before you opened the picker: once the picker's window closes and that window has the focus
+again, the daemon types `Ctrl+V` there (`Ctrl+Shift+V` in terminals such as kitty, GNOME
+Terminal or xterm), using the X server's XTEST extension.
+
+- X11 cannot tell whether the focus is in a text field, so the shortcut is always typed.
+  Where `Ctrl+V` does nothing, the entry simply stays on the clipboard. Where it means
+  something else (a file manager pastes files with it), use `Alt+Enter` instead.
+- If the focus does not leave the picker's window within 1.5 seconds, for example
+  because you ran the picker inside a terminal that stays open, nothing is pasted.
+- `Alt+Enter` and not `Shift+Enter`: most terminals send the same key for `Enter` and
+  `Shift+Enter`.
 
 Images show up as `📷 image 1920×1080` (search for `image` to list them all). When one is
 selected, the preview pane shows its thumbnail: as a real picture in terminals that support
@@ -42,13 +57,40 @@ the image itself, ready to paste into any program that accepts pictures.
 | `clipboardx daemon` | Watch the clipboard and record history |
 | `clipboardx help` | Show usage |
 
+### Start the daemon automatically (systemd)
+
+Save this as `~/.config/systemd/user/clipboardx.service`, with the path to your binary:
+
+```ini
+[Unit]
+Description=clipboardx clipboard history daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/path/to/clipboardx daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+```
+
+Then run `systemctl --user enable --now clipboardx`. Its log is in
+`journalctl --user -u clipboardx`; after rebuilding, run `systemctl --user restart clipboardx`.
+
 ### Open the picker with a keyboard shortcut (GNOME)
 
 Settings → Keyboard → Keyboard Shortcuts → Custom Shortcuts → add one with the command:
 
 ```sh
 gnome-terminal --title=clipboardx -- /path/to/clipboardx pick
+# or, with kitty:
+kitty --class clipboardx --title clipboardx /path/to/clipboardx pick
 ```
+
+Use absolute paths: shortcuts do not always see the `PATH` of your shell. `Super+V` is
+already taken by GNOME's notification list; `Super+Shift+V` is usually free.
 
 ## Configuration
 
