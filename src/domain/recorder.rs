@@ -1,14 +1,15 @@
 //! Keeps the in-memory history, its persistent storage and the image files in step.
 //!
-//! The recorder only knows the `HistoryStore` trait, not SQLite: any storage that
-//! implements the trait can be plugged in (tests use an in-memory fake).
+//! The recorder only knows the `HistoryStore` and `ImageFiles` traits, not SQLite or
+//! the filesystem: any adapter implementing them can be plugged in (tests use
+//! in-memory fakes).
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io;
 
-use crate::domain::history::{ClipboardEntry, EntryContent, History, PushOutcome, SizeLimits};
-use crate::storage::image_store::{EncodedImage, ImageStore};
+use crate::domain::history::{
+    ClipboardEntry, EncodedImage, EntryContent, History, PushOutcome, SizeLimits,
+};
 
 /// What `HistoryStore::trim_to` removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,18 +34,34 @@ pub(crate) trait HistoryStore {
     fn trim_to(&mut self, max_entries: usize) -> Result<Trimmed, Self::Error>;
 }
 
-#[derive(Debug)]
-pub(crate) enum RecorderError<E> {
-    /// The history database failed.
-    Store(E),
-    /// Writing a new image's files failed; the image was not recorded.
-    ImageWrite(io::Error),
-    /// Deleting the files of trimmed images failed. The entries are gone; the
-    /// leftover files are removed by the orphan cleanup at the next start.
-    ImageCleanup(io::Error),
+/// Where the pixels of image entries live, apart from the history rows.
+pub(crate) trait ImageFiles {
+    type Error: std::error::Error;
+
+    /// Stores the files of `image`. Writing an image that is already stored does nothing.
+    fn write(&self, image: &EncodedImage) -> Result<(), Self::Error>;
+
+    /// Deletes the files of `image_id`; files that are already gone are not an error.
+    fn remove(&self, image_id: &str) -> Result<(), Self::Error>;
+
+    /// Deletes every file whose image id is not in `referenced`, including leftovers
+    /// of interrupted writes. Returns how many files were removed.
+    fn remove_orphans(&self, referenced: &HashSet<&str>) -> Result<usize, Self::Error>;
 }
 
-impl<E: fmt::Display> fmt::Display for RecorderError<E> {
+/// `S` is the history store's error, `I` the image files' error.
+#[derive(Debug)]
+pub(crate) enum RecorderError<S, I> {
+    /// The history database failed.
+    Store(S),
+    /// Writing a new image's files failed; the image was not recorded.
+    ImageWrite(I),
+    /// Deleting the files of trimmed images failed. The entries are gone; the
+    /// leftover files are removed by the orphan cleanup at the next start.
+    ImageCleanup(I),
+}
+
+impl<S: fmt::Display, I: fmt::Display> fmt::Display for RecorderError<S, I> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(source) => write!(formatter, "could not save history: {source}"),
@@ -56,7 +73,11 @@ impl<E: fmt::Display> fmt::Display for RecorderError<E> {
     }
 }
 
-impl<E: std::error::Error + 'static> std::error::Error for RecorderError<E> {
+impl<S, I> std::error::Error for RecorderError<S, I>
+where
+    S: std::error::Error + 'static,
+    I: std::error::Error + 'static,
+{
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store(source) => Some(source),
@@ -65,22 +86,25 @@ impl<E: std::error::Error + 'static> std::error::Error for RecorderError<E> {
     }
 }
 
-pub(crate) struct Recorder<S: HistoryStore> {
+/// The error type of a recorder over store `S` and image files `I`.
+type RecorderErrorOf<S, I> = RecorderError<<S as HistoryStore>::Error, <I as ImageFiles>::Error>;
+
+pub(crate) struct Recorder<S: HistoryStore, I: ImageFiles> {
     history: History,
     store: S,
-    images: ImageStore,
+    images: I,
 }
 
-impl<S: HistoryStore> Recorder<S> {
+impl<S: HistoryStore, I: ImageFiles> Recorder<S, I> {
     /// Restores the history from `store`, first removing entries beyond `capacity`
     /// (the user may have lowered `max_entries`) together with their image files.
     /// Returns the recorder and how many stored entries were removed.
     pub fn open(
         mut store: S,
-        images: ImageStore,
+        images: I,
         capacity: usize,
         limits: SizeLimits,
-    ) -> Result<(Self, usize), RecorderError<S::Error>> {
+    ) -> Result<(Self, usize), RecorderErrorOf<S, I>> {
         let trimmed = store.trim_to(capacity).map_err(RecorderError::Store)?;
         let saved_entries = store.load_recent(capacity).map_err(RecorderError::Store)?;
         let history = History::restore(saved_entries, capacity, limits);
@@ -103,7 +127,7 @@ impl<S: HistoryStore> Recorder<S> {
     ///
     /// On a storage error the in-memory history is still updated, so the value stays
     /// usable for this session even if it could not be written to disk.
-    pub fn record(&mut self, text: String) -> Result<PushOutcome, RecorderError<S::Error>> {
+    pub fn record(&mut self, text: String) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
         self.record_content(EntryContent::Text(text))
     }
 
@@ -112,7 +136,7 @@ impl<S: HistoryStore> Recorder<S> {
     pub fn record_image(
         &mut self,
         image: &EncodedImage,
-    ) -> Result<PushOutcome, RecorderError<S::Error>> {
+    ) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
         let content = EntryContent::Image(image.info.clone());
         if self.history.exceeds_size_limit(&content) {
             return Ok(PushOutcome::TooLarge);
@@ -126,7 +150,7 @@ impl<S: HistoryStore> Recorder<S> {
     fn record_content(
         &mut self,
         content: EntryContent,
-    ) -> Result<PushOutcome, RecorderError<S::Error>> {
+    ) -> Result<PushOutcome, RecorderErrorOf<S, I>> {
         let outcome = self.history.push(content);
 
         if matches!(outcome, PushOutcome::Added | PushOutcome::MovedToFront)
@@ -146,7 +170,7 @@ impl<S: HistoryStore> Recorder<S> {
 
     /// Deletes image files that no history entry references (left by crashes or
     /// failed cleanups). Returns how many files were removed.
-    pub fn remove_orphan_images(&self) -> io::Result<usize> {
+    pub fn remove_orphan_images(&self) -> Result<usize, I::Error> {
         let referenced: HashSet<&str> = self
             .history
             .iter()
@@ -156,7 +180,7 @@ impl<S: HistoryStore> Recorder<S> {
         self.images.remove_orphans(&referenced)
     }
 
-    fn delete_image_files(&self, image_ids: &[String]) -> Result<(), RecorderError<S::Error>> {
+    fn delete_image_files(&self, image_ids: &[String]) -> Result<(), RecorderErrorOf<S, I>> {
         for image_id in image_ids {
             self.images
                 .remove(image_id)
@@ -170,7 +194,7 @@ impl<S: HistoryStore> Recorder<S> {
     }
 
     #[cfg(test)]
-    pub fn images(&self) -> &ImageStore {
+    pub fn images(&self) -> &I {
         &self.images
     }
 }
@@ -178,9 +202,11 @@ impl<S: HistoryStore> Recorder<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::image_store::tests::test_image;
+    use crate::domain::history::ImageInfo;
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::io;
     use std::time::SystemTime;
-    use tempfile::TempDir;
 
     const LIMITS: SizeLimits = SizeLimits {
         max_text_bytes: 1_024,
@@ -238,10 +264,79 @@ mod tests {
         }
     }
 
+    const FULL_SUFFIX: &str = ".png";
+    const THUMBNAIL_SUFFIX: &str = ".thumb.png";
+
+    /// In-memory stand-in for the image directory: holds file names, two per image,
+    /// so tests can check that both files of an image come and go together.
+    #[derive(Default)]
+    struct FakeImageFiles {
+        files: RefCell<BTreeSet<String>>,
+        fail_writes: bool,
+    }
+
+    impl FakeImageFiles {
+        fn holds(&self, image_id: &str) -> (bool, bool) {
+            let files = self.files.borrow();
+            (
+                files.contains(&format!("{image_id}{FULL_SUFFIX}")),
+                files.contains(&format!("{image_id}{THUMBNAIL_SUFFIX}")),
+            )
+        }
+    }
+
+    impl ImageFiles for FakeImageFiles {
+        type Error = io::Error;
+
+        fn write(&self, image: &EncodedImage) -> Result<(), io::Error> {
+            if self.fail_writes {
+                return Err(io::Error::other("disk full"));
+            }
+            let mut files = self.files.borrow_mut();
+            files.insert(format!("{}{THUMBNAIL_SUFFIX}", image.info.id));
+            files.insert(format!("{}{FULL_SUFFIX}", image.info.id));
+            Ok(())
+        }
+
+        fn remove(&self, image_id: &str) -> Result<(), io::Error> {
+            let mut files = self.files.borrow_mut();
+            files.remove(&format!("{image_id}{THUMBNAIL_SUFFIX}"));
+            files.remove(&format!("{image_id}{FULL_SUFFIX}"));
+            Ok(())
+        }
+
+        fn remove_orphans(&self, referenced: &HashSet<&str>) -> Result<usize, io::Error> {
+            let mut files = self.files.borrow_mut();
+            let before = files.len();
+            files.retain(|file_name| {
+                let image_id = file_name.split('.').next().unwrap_or_default();
+                referenced.contains(image_id)
+            });
+            Ok(before - files.len())
+        }
+    }
+
+    type TestRecorder = Recorder<FakeStore, FakeImageFiles>;
+
     fn entry(content: &str) -> ClipboardEntry {
         ClipboardEntry {
             content: content.into(),
             copied_at: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// An already-encoded image; `shade` decides its id, so equal shades mean equal pixels.
+    fn test_image(width: u32, height: u32, shade: u8) -> EncodedImage {
+        let png = vec![shade; 64];
+        EncodedImage {
+            info: ImageInfo {
+                id: format!("{shade:064x}"),
+                width,
+                height,
+                png_bytes: png.len(),
+            },
+            png,
+            thumbnail_png: vec![shade; 16],
         }
     }
 
@@ -250,39 +345,23 @@ mod tests {
         entry.content.preview(usize::MAX)
     }
 
-    fn history_contents<S: HistoryStore>(recorder: &Recorder<S>) -> Vec<String> {
+    fn history_contents(recorder: &TestRecorder) -> Vec<String> {
         recorder.history().iter().map(describe).collect()
     }
 
-    fn image_store() -> (TempDir, ImageStore) {
-        let scratch = tempfile::tempdir().unwrap();
-        let images = ImageStore::open(&scratch.path().join("images")).unwrap();
-        (scratch, images)
+    fn open(store: FakeStore, capacity: usize, limits: SizeLimits) -> (TestRecorder, usize) {
+        Recorder::open(store, FakeImageFiles::default(), capacity, limits).unwrap()
     }
 
-    /// Opens a recorder with a private image directory that lives as long as the returned guard.
-    fn open(
-        store: FakeStore,
-        capacity: usize,
-        limits: SizeLimits,
-    ) -> (TempDir, Recorder<FakeStore>, usize) {
-        let (scratch, images) = image_store();
-        let (recorder, removed) = Recorder::open(store, images, capacity, limits).unwrap();
-        (scratch, recorder, removed)
-    }
-
-    fn image_files_exist(recorder: &Recorder<FakeStore>, image_id: &str) -> (bool, bool) {
-        (
-            recorder.images().full_path(image_id).unwrap().exists(),
-            recorder.images().thumbnail_path(image_id).unwrap().exists(),
-        )
+    fn image_files_exist(recorder: &TestRecorder, image_id: &str) -> (bool, bool) {
+        recorder.images().holds(image_id)
     }
 
     #[test]
     fn open_restores_stored_entries_newest_first() {
         let store = FakeStore::with_contents(&["new", "old"]);
 
-        let (_scratch, recorder, removed) = open(store, 10, LIMITS);
+        let (recorder, removed) = open(store, 10, LIMITS);
 
         assert_eq!(history_contents(&recorder), vec!["new", "old"]);
         assert_eq!(removed, 0);
@@ -292,7 +371,7 @@ mod tests {
     fn open_trims_store_when_capacity_was_lowered() {
         let store = FakeStore::with_contents(&["c", "b", "a"]);
 
-        let (_scratch, recorder, removed) = open(store, 2, LIMITS);
+        let (recorder, removed) = open(store, 2, LIMITS);
 
         assert_eq!(history_contents(&recorder), vec!["c", "b"]);
         assert_eq!(removed, 1);
@@ -301,7 +380,7 @@ mod tests {
 
     #[test]
     fn record_persists_new_value() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
 
         assert_eq!(recorder.record("hello".into()).unwrap(), PushOutcome::Added);
 
@@ -311,7 +390,7 @@ mod tests {
     #[test]
     fn record_persists_repeat_as_most_recent() {
         let store = FakeStore::with_contents(&["b", "a"]);
-        let (_scratch, mut recorder, _) = open(store, 10, LIMITS);
+        let (mut recorder, _) = open(store, 10, LIMITS);
 
         assert_eq!(
             recorder.record("a".into()).unwrap(),
@@ -327,7 +406,7 @@ mod tests {
             max_text_bytes: 4,
             ..LIMITS
         };
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, limits);
+        let (mut recorder, _) = open(FakeStore::default(), 10, limits);
 
         assert_eq!(recorder.record("   ".into()).unwrap(), PushOutcome::Ignored);
         assert_eq!(
@@ -340,7 +419,7 @@ mod tests {
 
     #[test]
     fn record_keeps_store_within_capacity() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 2, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 2, LIMITS);
 
         for content in ["a", "b", "c"] {
             recorder.record(content.into()).unwrap();
@@ -356,7 +435,7 @@ mod tests {
             fail_saves: true,
             ..FakeStore::default()
         };
-        let (_scratch, mut recorder, _) = open(store, 10, LIMITS);
+        let (mut recorder, _) = open(store, 10, LIMITS);
 
         assert!(matches!(
             recorder.record("unsaved".into()),
@@ -368,7 +447,7 @@ mod tests {
 
     #[test]
     fn record_image_writes_files_and_persists_entry() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
         let image = test_image(8, 4, 1);
 
         assert_eq!(recorder.record_image(&image).unwrap(), PushOutcome::Added);
@@ -378,8 +457,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_image_write_records_nothing() {
+        let images = FakeImageFiles {
+            fail_writes: true,
+            ..FakeImageFiles::default()
+        };
+        let (mut recorder, _) = Recorder::open(FakeStore::default(), images, 10, LIMITS).unwrap();
+
+        assert!(matches!(
+            recorder.record_image(&test_image(8, 4, 1)),
+            Err(RecorderError::ImageWrite(_))
+        ));
+
+        // The files are written before the row, so a failed write leaves no row
+        // pointing to a missing file.
+        assert!(recorder.store.contents().is_empty());
+        assert!(history_contents(&recorder).is_empty());
+    }
+
+    #[test]
     fn recording_the_same_image_again_moves_it_to_front() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
         let image = test_image(8, 4, 1);
         recorder.record_image(&image).unwrap();
         recorder.record("text".into()).unwrap();
@@ -399,7 +497,7 @@ mod tests {
             max_image_bytes: image.info.png_bytes - 1,
             ..LIMITS
         };
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, limits);
+        let (mut recorder, _) = open(FakeStore::default(), 10, limits);
 
         assert_eq!(
             recorder.record_image(&image).unwrap(),
@@ -412,7 +510,7 @@ mod tests {
 
     #[test]
     fn trimming_an_image_entry_deletes_both_files() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 1, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 1, LIMITS);
         let image = test_image(8, 4, 1);
         recorder.record_image(&image).unwrap();
 
@@ -424,7 +522,7 @@ mod tests {
 
     #[test]
     fn open_with_lower_capacity_deletes_files_of_trimmed_images() {
-        let (scratch, images) = image_store();
+        let images = FakeImageFiles::default();
         let image = test_image(8, 4, 2);
         images.write(&image).unwrap();
         let mut store = FakeStore::with_contents(&["newest"]);
@@ -437,12 +535,11 @@ mod tests {
 
         assert_eq!(removed, 1);
         assert_eq!(image_files_exist(&recorder, &image.info.id), (false, false));
-        drop(scratch);
     }
 
     #[test]
     fn remove_orphan_images_keeps_only_files_of_history_entries() {
-        let (_scratch, mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
+        let (mut recorder, _) = open(FakeStore::default(), 10, LIMITS);
         let referenced = test_image(8, 4, 1);
         let orphan = test_image(8, 4, 2);
         recorder.record_image(&referenced).unwrap();

@@ -258,14 +258,6 @@ fn write_default_template(path: &Path) -> Result<(), ConfigError> {
         .map_err(to_create_error)
 }
 
-/// Config location following the XDG spec: `$XDG_CONFIG_HOME/clipboardx/config.toml`,
-/// falling back to `$HOME/.config/clipboardx/config.toml`.
-// Unused since the daemon reads `paths::config_file` directly; kept until removal is decided.
-#[allow(dead_code)]
-pub(crate) fn default_path() -> Option<PathBuf> {
-    crate::paths::config_file()
-}
-
 #[cfg(test)]
 fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let config_base = crate::paths::resolve_base_dir(xdg_config_home, home, ".config")?;

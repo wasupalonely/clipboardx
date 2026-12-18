@@ -22,6 +22,14 @@ impl ImageInfo {
     }
 }
 
+/// An image ready to be stored: its metadata plus both encoded PNG files.
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedImage {
+    pub info: ImageInfo,
+    pub png: Vec<u8>,
+    pub thumbnail_png: Vec<u8>,
+}
+
 /// What a history entry holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EntryContent {

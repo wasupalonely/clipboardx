@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage, imageops};
 
-use crate::domain::history::ImageInfo;
+use crate::domain::history::{EncodedImage, ImageInfo};
+use crate::domain::recorder::ImageFiles;
 use crate::storage::sqlite_store::{PRIVATE_FILE_MODE, StoreError, prepare_private_dir};
 
 /// Longest side of a thumbnail, in pixels.
@@ -30,14 +31,6 @@ const THUMBNAIL_SUFFIX: &str = ".thumb.png";
 const TEMPORARY_SUFFIX: &str = ".tmp";
 const IMAGE_ID_HEX_LEN: usize = 64;
 const RGBA_BYTES_PER_PIXEL: u64 = 4;
-
-/// An image ready to be stored: its metadata plus both encoded PNG files.
-#[derive(Debug, Clone)]
-pub(crate) struct EncodedImage {
-    pub info: ImageInfo,
-    pub png: Vec<u8>,
-    pub thumbnail_png: Vec<u8>,
-}
 
 #[derive(Debug)]
 pub(crate) enum ImageError {
@@ -232,6 +225,23 @@ impl ImageStore {
     }
 }
 
+/// Lets the recorder drive the real image directory through its domain port.
+impl ImageFiles for ImageStore {
+    type Error = io::Error;
+
+    fn write(&self, image: &EncodedImage) -> io::Result<()> {
+        ImageStore::write(self, image)
+    }
+
+    fn remove(&self, image_id: &str) -> io::Result<()> {
+        ImageStore::remove(self, image_id)
+    }
+
+    fn remove_orphans(&self, referenced: &HashSet<&str>) -> io::Result<usize> {
+        ImageStore::remove_orphans(self, referenced)
+    }
+}
+
 fn is_valid_image_id(image_id: &str) -> bool {
     image_id.len() == IMAGE_ID_HEX_LEN
         && image_id
@@ -279,12 +289,12 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use tempfile::TempDir;
 
     /// A solid-color RGBA image of the given size.
-    pub(crate) fn test_image(width: usize, height: usize, shade: u8) -> EncodedImage {
+    fn test_image(width: usize, height: usize, shade: u8) -> EncodedImage {
         let rgba = [shade, 0, 255 - shade, 255].repeat(width * height);
         encode_image(width, height, rgba).unwrap()
     }

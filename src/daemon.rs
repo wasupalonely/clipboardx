@@ -29,11 +29,14 @@ use crate::storage::sqlite_store::SqliteStore;
 /// Image files live next to the database, in their own private directory.
 const IMAGES_DIR_NAME: &str = "images";
 
-type SharedRecorder = Arc<Mutex<Recorder<SqliteStore>>>;
+/// The recorder wired to the real adapters: SQLite rows and on-disk image files.
+type DaemonRecorder = Recorder<SqliteStore, ImageStore>;
+
+type SharedRecorder = Arc<Mutex<DaemonRecorder>>;
 
 /// Locks the shared history. A poisoned lock means another thread panicked mid-update;
 /// the history itself is still usable, so recover it instead of crashing the daemon.
-fn lock_recorder(recorder: &SharedRecorder) -> MutexGuard<'_, Recorder<SqliteStore>> {
+fn lock_recorder(recorder: &SharedRecorder) -> MutexGuard<'_, DaemonRecorder> {
     recorder
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -53,7 +56,7 @@ fn load_config() -> Result<Config, String> {
     Ok(loaded.config)
 }
 
-fn open_recorder(config: &Config) -> Result<Recorder<SqliteStore>, String> {
+fn open_recorder(config: &Config) -> Result<DaemonRecorder, String> {
     let db_path = paths::history_db()
         .ok_or("cannot locate data directory: neither XDG_DATA_HOME nor HOME is set")?;
 

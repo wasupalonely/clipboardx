@@ -106,7 +106,7 @@ impl ClipboardWatcher {
 
     fn finish_capture(
         &self,
-        recorded: Result<PushOutcome, RecorderError<StoreError>>,
+        recorded: Result<PushOutcome, RecorderError<StoreError, io::Error>>,
         content: &EntryContent,
         stored: usize,
     ) {
