@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use eframe::egui::{self, ViewportBuilder};
 
 use self::app::{Content, PickerWindow};
-use crate::config::MAX_ENTRIES_RANGE;
+use crate::config::{self, MAX_ENTRIES_RANGE};
 use crate::ipc::client;
 use crate::paths;
 use crate::picker::state::PickerState;
@@ -47,11 +47,12 @@ pub fn run() -> ExitCode {
         eprintln!("cannot locate runtime directory: XDG_RUNTIME_DIR is not set");
         return ExitCode::FAILURE;
     };
+    let (config, config_error) = config::load_for_picker();
     let content = match client::list_entries(&socket, *MAX_ENTRIES_RANGE.end() as usize) {
         Ok(entries) if entries.is_empty() => {
             Content::Message("The clipboard history is empty: copy something first.".into())
         }
-        Ok(entries) => Content::History(PickerState::new(entries)),
+        Ok(entries) => Content::History(PickerState::with_keys(entries, config.picker_keys)),
         Err(list_error) => Content::Message(list_error.to_string()),
     };
 
@@ -67,7 +68,7 @@ pub fn run() -> ExitCode {
         options,
         Box::new(|creation| {
             creation.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(PickerWindow::new(socket, content)))
+            Ok(Box::new(PickerWindow::new(socket, content, config_error)))
         }),
     );
     match launched {

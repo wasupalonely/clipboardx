@@ -31,3 +31,20 @@ watch_interval_ms = 100
 # still holds them. Copying one again restarts its time.
 # Allowed: 5 to 600. Default: 30.
 ttl_seconds = 30
+
+[keys]
+# Keys inside the picker, the same in the window and in the terminal.
+# Each setting takes one key or a list: paste = "Enter", up = ["Up", "Ctrl+P"].
+# An empty list, such as copy_only = [], leaves that command without a key.
+#
+# Write a key as Modifier+...+Key. Modifiers: Ctrl, Alt, Shift.
+# Keys: a-z, 0-9, Enter, Esc, Tab, Space, Backspace, Delete, Insert, Home, End,
+# PageUp, PageDown, Up, Down, Left, Right, F1 to F12.
+# Letters, digits and Space need Ctrl: without it they type into the search.
+# Most terminals cannot tell Shift+Enter from Enter; the window can.
+paste = "Enter"
+copy_only = "Alt+Enter"
+up = ["Up", "Ctrl+P"]
+down = ["Down", "Ctrl+N"]
+clear_search = "Ctrl+U"
+close = ["Esc", "Ctrl+C"]

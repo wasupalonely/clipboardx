@@ -17,7 +17,7 @@ use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
 use crate::ipc::client;
 use crate::ipc::protocol::WireEntry;
-use crate::picker::format::{format_age, preview_title};
+use crate::picker::format::{format_age, help_line, preview_title};
 use crate::picker::state::{PickerAction, PickerState};
 use crate::storage::image_store::decode_thumbnail;
 
@@ -27,8 +27,6 @@ const LIST_WIDTH_SHARE: f32 = 0.55;
 const ROW_PREVIEW_CHARS: usize = 200;
 /// Secrets show seconds left, so the window repaints at least this often.
 const REDRAW_INTERVAL: Duration = Duration::from_secs(1);
-/// Plain ASCII on purpose: egui's bundled fonts have no arrows or emoji.
-const HELP: &str = "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close";
 const KIND_CHIP_WIDTH: f32 = 46.0;
 
 /// What the window shows: the history, or why it cannot show it.
@@ -54,13 +52,15 @@ pub(crate) struct PickerWindow {
 }
 
 impl PickerWindow {
-    pub fn new(socket: PathBuf, content: Content) -> Self {
+    /// `notice` is shown in place of the help line until a choice fails, such as a
+    /// config file that could not be used.
+    pub fn new(socket: PathBuf, content: Content, notice: Option<String>) -> Self {
         Self {
             socket,
             content,
             thumbnails: HashMap::new(),
             focus: FocusTracker::default(),
-            error: None,
+            error: notice,
             list_offset: 0.0,
             list_view_height: 0.0,
             drawn_selection: None,
@@ -147,6 +147,8 @@ impl PickerWindow {
             return;
         };
         draw_search_line(ui, state);
+        // Built now: the list below needs `self` mutably.
+        let help = help_line(state.keys());
         ui.separator();
 
         let body_height = ui.available_height() - 2.0 * ROW_HEIGHT;
@@ -166,7 +168,8 @@ impl PickerWindow {
         ui.separator();
         match &self.error {
             Some(error) => ui.colored_label(ui.visuals().error_fg_color, error),
-            None => ui.weak(HELP),
+            // Key names are plain ASCII: egui's bundled fonts have no arrows or emoji.
+            None => ui.weak(help),
         };
     }
 

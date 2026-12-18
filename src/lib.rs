@@ -3,6 +3,7 @@ pub mod daemon;
 pub(crate) mod domain;
 pub mod gui;
 pub(crate) mod ipc;
+pub(crate) mod keys;
 pub(crate) mod paths;
 pub mod picker;
 pub(crate) mod storage;

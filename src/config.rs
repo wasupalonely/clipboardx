@@ -13,6 +13,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::keys::{InvalidSetting, PickerCommand, PickerKeys};
+
 /// Commented config written on first run; also the source of truth for defaults.
 pub(crate) const DEFAULT_CONFIG_TEMPLATE: &str = include_str!("../assets/config.default.toml");
 
@@ -32,12 +34,35 @@ const DEFAULT_SECRET_TTL_SECONDS: u64 = 30;
 /// Validated settings, always inside their allowed ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
+    /// What each key does inside the picker (terminal and window alike).
+    pub picker_keys: PickerKeys,
     pub max_entries: usize,
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
     pub watch_interval_ms: u64,
     /// How long a detected secret stays in the history before it is forgotten.
     pub secret_ttl: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        parse("").expect("an empty config is valid").config
+    }
+}
+
+/// Settings for a picker: the user's file, or the defaults together with why the file
+/// could not be used. A picker still opens with a broken config; it shows the reason.
+pub(crate) fn load_for_picker() -> (Config, Option<String>) {
+    let Some(path) = crate::paths::config_file() else {
+        return (Config::default(), None);
+    };
+    match load_or_create(&path) {
+        Ok(loaded) => (loaded.config, None),
+        Err(load_error) => (
+            Config::default(),
+            Some(format!("{load_error} (using default settings)")),
+        ),
+    }
 }
 
 /// A setting the user asked for that had to be adjusted to fit its limits.
@@ -72,18 +97,35 @@ pub(crate) struct LoadedConfig {
 
 #[derive(Debug)]
 pub(crate) enum ConfigError {
-    Read {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Create {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
+    Read { path: PathBuf, source: io::Error },
+    Create { path: PathBuf, source: io::Error },
+    Parse { path: PathBuf, source: ParseError },
+}
+
+/// Why config text was refused: it is not valid TOML for our settings, or a value
+/// cannot be used.
+#[derive(Debug)]
+pub(crate) enum ParseError {
+    Toml(toml::de::Error),
+    Invalid(InvalidSetting),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Toml(toml_error) => write!(formatter, "{toml_error}"),
+            Self::Invalid(invalid) => write!(formatter, "{}: {}", invalid.setting, invalid.message),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Toml(toml_error) => Some(toml_error),
+            Self::Invalid(_) => None,
+        }
+    }
 }
 
 impl fmt::Display for ConfigError {
@@ -120,9 +162,56 @@ impl std::error::Error for ConfigError {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
+    keys: RawKeys,
     history: RawHistory,
     daemon: RawDaemon,
     secrets: RawSecrets,
+}
+
+/// Each picker command takes one binding or a list; a missing one keeps its default.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawKeys {
+    paste: Option<OneOrMany>,
+    copy_only: Option<OneOrMany>,
+    up: Option<OneOrMany>,
+    down: Option<OneOrMany>,
+    clear_search: Option<OneOrMany>,
+    close: Option<OneOrMany>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(single) => vec![single],
+            Self::Many(list) => list,
+        }
+    }
+}
+
+impl RawKeys {
+    fn picker_keys(self) -> Result<PickerKeys, InvalidSetting> {
+        let configured = [
+            (PickerCommand::Paste, self.paste),
+            (PickerCommand::CopyOnly, self.copy_only),
+            (PickerCommand::Up, self.up),
+            (PickerCommand::Down, self.down),
+            (PickerCommand::ClearSearch, self.clear_search),
+            (PickerCommand::Close, self.close),
+        ];
+        let texts: Vec<(PickerCommand, Vec<String>)> = configured
+            .into_iter()
+            .filter_map(|(command, bindings)| Some((command, bindings?.into_vec())))
+            .collect();
+        PickerKeys::from_texts(&texts)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,9 +261,10 @@ impl Default for RawSecrets {
 }
 
 /// Parses config text, applying defaults for missing keys and clamping out-of-range values.
-pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
-    let raw: RawConfig = toml::from_str(toml_text)?;
+pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
+    let raw: RawConfig = toml::from_str(toml_text).map_err(ParseError::Toml)?;
     let mut warnings = Vec::new();
+    let picker_keys = raw.keys.picker_keys().map_err(ParseError::Invalid)?;
 
     let max_entries = clamp_setting(
         "history.max_entries",
@@ -209,6 +299,7 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, toml::de::Error> {
     );
 
     let config = Config {
+        picker_keys,
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
         max_image_bytes: to_usize(max_image_size_kb * 1_024),
@@ -296,8 +387,11 @@ fn resolve_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<Pat
 mod tests {
     use super::*;
 
+    use crate::keys::{PickerCommand, parse_binding};
+
     fn defaults() -> Config {
         Config {
+            picker_keys: PickerKeys::default(),
             max_entries: 100,
             max_entry_bytes: 1_024 * 1_024,
             max_image_bytes: 5_120 * 1_024,
@@ -379,6 +473,7 @@ mod tests {
         assert_eq!(
             loaded.config,
             Config {
+                picker_keys: PickerKeys::default(),
                 max_entries: 500,
                 max_entry_bytes: 64 * 1_024,
                 max_image_bytes: 5_120 * 1_024,
@@ -446,6 +541,29 @@ mod tests {
         assert_eq!(loaded.config.max_entry_bytes, 10_240 * 1_024);
         assert_eq!(loaded.config.watch_interval_ms, 2_000);
         assert_eq!(loaded.warnings.len(), 2);
+    }
+
+    #[test]
+    fn picker_keys_accept_one_binding_or_a_list() {
+        let loaded = parse("[keys]\npaste = \"Tab\"\nup = [\"Up\", \"Ctrl+K\"]\n").unwrap();
+        let keys = &loaded.config.picker_keys;
+        let command = |text: &str| keys.command_for(&parse_binding(text).unwrap());
+
+        assert_eq!(command("Tab"), Some(PickerCommand::Paste));
+        assert_eq!(command("Enter"), None);
+        assert_eq!(command("Ctrl+K"), Some(PickerCommand::Up));
+        assert_eq!(command("Ctrl+P"), None);
+        assert_eq!(command("Ctrl+U"), Some(PickerCommand::ClearSearch));
+    }
+
+    #[test]
+    fn invalid_picker_keys_name_the_setting() {
+        let parse_error = parse("[keys]\nclose = \"Ctrl+U\"\n").unwrap_err();
+
+        assert_eq!(
+            parse_error.to_string(),
+            "keys.close: `Ctrl+U` is already bound to keys.clear_search"
+        );
     }
 
     #[test]

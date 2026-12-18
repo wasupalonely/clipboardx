@@ -3,6 +3,7 @@
 
 use crate::domain::content_kind::ContentKind;
 use crate::ipc::protocol::WireEntry;
+use crate::keys::{PickerCommand, PickerKeys};
 
 /// Title of the preview pane: the entry's kind plus its size, how much of it the
 /// preview shows, or a secret's seconds left.
@@ -47,9 +48,58 @@ pub(crate) fn format_size(bytes: usize) -> String {
     }
 }
 
+/// One line listing what the configured keys do, such as
+/// "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close".
+/// Commands without a key are left out.
+pub(crate) fn help_line(keys: &PickerKeys) -> String {
+    let key_of = |command| {
+        keys.first_binding(command)
+            .map(|binding| binding.to_string())
+    };
+    let movement = match (key_of(PickerCommand::Up), key_of(PickerCommand::Down)) {
+        (Some(up), Some(down)) => Some(format!("{up}/{down}")),
+        (single, None) | (None, single) => single,
+    };
+    let parts = [
+        (key_of(PickerCommand::Paste), "paste"),
+        (key_of(PickerCommand::CopyOnly), "copy only"),
+        (movement, "move"),
+        (key_of(PickerCommand::ClearSearch), "clear"),
+        (key_of(PickerCommand::Close), "close"),
+    ];
+    parts
+        .into_iter()
+        .filter_map(|(key, what)| Some(format!("{} {what}", key?)))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_line_lists_the_default_keys() {
+        assert_eq!(
+            help_line(&PickerKeys::default()),
+            "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Esc close"
+        );
+    }
+
+    #[test]
+    fn help_line_follows_configured_keys_and_skips_unbound_commands() {
+        let keys = PickerKeys::from_texts(&[
+            (PickerCommand::Paste, vec!["Tab".into()]),
+            (PickerCommand::CopyOnly, vec![]),
+            (PickerCommand::Down, vec![]),
+        ])
+        .unwrap();
+
+        assert_eq!(
+            help_line(&keys),
+            "Tab paste · Up move · Ctrl+U clear · Esc close"
+        );
+    }
 
     #[test]
     fn age_uses_the_largest_whole_unit() {

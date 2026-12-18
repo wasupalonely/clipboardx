@@ -36,6 +36,7 @@ makes it case-sensitive. Search looks at the first 1 KB of each entry.
 
 In the picker: type to search, `↑`/`↓` (or `Ctrl+P`/`Ctrl+N`) to move, `Enter` to copy the
 entry and paste it, `Alt+Enter` to only copy it, `Ctrl+U` to clear the search, `Esc` to quit.
+All of these keys can be changed (see [Keys](#keys)).
 
 ### How `Enter` pastes
 
@@ -115,6 +116,30 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 
 Values outside the allowed range are adjusted to the nearest limit with a warning.
 A misspelled setting stops the daemon with an error pointing at the line.
+
+### Keys
+
+The `[keys]` section sets what each key does in the picker, in the window and in the
+terminal alike. Each setting takes one key or a list, and an empty list `[]` leaves a
+command without a key:
+
+```toml
+[keys]
+paste = "Enter"
+copy_only = "Alt+Enter"
+up = ["Up", "Ctrl+P"]
+down = ["Down", "Ctrl+N"]
+clear_search = "Ctrl+U"
+close = ["Esc", "Ctrl+C"]
+```
+
+Write keys as `Modifier+...+Key`, with the modifiers `Ctrl`, `Alt` and `Shift` and the
+keys `a`–`z`, `0`–`9`, `Enter`, `Esc`, `Tab`, `Space`, `Backspace`, `Delete`, `Insert`,
+`Home`, `End`, `PageUp`, `PageDown`, `Up`, `Down`, `Left`, `Right` and `F1`–`F12`.
+Letters, digits and `Space` need `Ctrl`, because without it they type into the search.
+The same key cannot do two things. Most terminals cannot tell `Shift+Enter` from `Enter`;
+the window can. An invalid key stops the daemon with an error naming the setting; the
+pickers still open, with the default keys, and say why.
 
 ## Secrets
 
