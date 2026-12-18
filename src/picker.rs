@@ -37,7 +37,7 @@ pub fn run() -> ExitCode {
 
     let mut state = PickerState::new(entries);
     let chosen_id = match ratatui::run(|terminal| {
-        let mut thumbnails = ThumbnailCache::new(paths::images_dir(), detect_graphics());
+        let mut thumbnails = ThumbnailCache::new(paths::images_dir());
         event_loop(terminal, &mut state, &mut thumbnails)
     }) {
         Ok(chosen_id) => chosen_id,
@@ -67,7 +67,20 @@ pub fn run() -> ExitCode {
 /// raw mode is on and before the first key is read. Terminals that answer nothing
 /// useful, such as GNOME Terminal, get unicode half-blocks instead.
 fn detect_graphics() -> Picker {
+    if !should_query_terminal(|name| std::env::var_os(name).is_some()) {
+        return Picker::halfblocks();
+    }
     Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+}
+
+/// VTE terminals (GNOME Terminal, Tilix, ...) never answer the graphics query, which
+/// would add a ~2 s timeout; terminals that identify themselves as graphics-capable
+/// are queried even when VTE variables leak into their environment.
+fn should_query_terminal(is_set: impl Fn(&str) -> bool) -> bool {
+    let graphics_terminal = ["KITTY_WINDOW_ID", "WEZTERM_EXECUTABLE", "ITERM_SESSION_ID"]
+        .iter()
+        .any(|name| is_set(name));
+    graphics_terminal || !is_set("VTE_VERSION")
 }
 
 /// Returns the chosen entry id, or `None` if the user quit.
@@ -77,6 +90,10 @@ fn event_loop(
     thumbnails: &mut ThumbnailCache,
 ) -> io::Result<Option<String>> {
     loop {
+        // Outside `draw`: the query writes escape codes and reads the reply from stdin.
+        if thumbnails.needs_graphics() && state.selected_image_id().is_some() {
+            thumbnails.set_graphics(detect_graphics());
+        }
         terminal.draw(|frame| render(frame, state, thumbnails))?;
 
         let Event::Key(key) = event::read()? else {
@@ -91,5 +108,32 @@ fn event_loop(
             PickerAction::Quit => return Ok(None),
             PickerAction::Choose(id) => return Ok(Some(id)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(names: &'static [&'static str]) -> impl Fn(&str) -> bool {
+        move |name| names.contains(&name)
+    }
+
+    #[test]
+    fn vte_terminals_skip_the_graphics_query() {
+        assert!(!should_query_terminal(env_with(&["VTE_VERSION"])));
+    }
+
+    #[test]
+    fn graphics_terminals_are_queried_even_with_vte_variables() {
+        assert!(should_query_terminal(env_with(&[
+            "VTE_VERSION",
+            "KITTY_WINDOW_ID"
+        ])));
+    }
+
+    #[test]
+    fn unknown_terminals_are_queried() {
+        assert!(should_query_terminal(env_with(&[])));
     }
 }

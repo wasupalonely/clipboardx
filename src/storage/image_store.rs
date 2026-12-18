@@ -146,23 +146,45 @@ pub(crate) fn decode_png(png: &[u8]) -> Result<DecodedImage, ImageError> {
 }
 
 fn decode_png_within(png: &[u8], max_raw_bytes: u64) -> Result<DecodedImage, ImageError> {
-    let decoder = PngDecoder::new(Cursor::new(png)).map_err(ImageError::Decode)?;
-    // The header is enough to know the size: a small PNG can expand to gigabytes of
-    // pixels, so the cap is enforced before any pixel buffer is allocated.
-    let (width, height) = decoder.dimensions();
-    let too_large = ImageError::TooLargeToProcess {
-        width: width as usize,
-        height: height as usize,
-    };
-    raw_rgba_bytes(u64::from(width), u64::from(height), max_raw_bytes).ok_or(too_large)?;
-    let pixels = DynamicImage::from_decoder(decoder)
-        .map_err(ImageError::Decode)?
-        .into_rgba8();
+    let pixels = decode_checked(png, max_raw_bytes)?.into_rgba8();
     Ok(DecodedImage {
-        width: width as usize,
-        height: height as usize,
+        width: pixels.width() as usize,
+        height: pixels.height() as usize,
         rgba: pixels.into_raw(),
     })
+}
+
+/// Thumbnails are at most 256×256 RGBA (256 KB); anything far bigger is not ours.
+const MAX_THUMBNAIL_RAW_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Decodes a stored thumbnail for display, with the same header-first size check.
+pub(crate) fn decode_thumbnail(png: &[u8]) -> Result<DynamicImage, ImageError> {
+    decode_thumbnail_within(png, MAX_THUMBNAIL_RAW_BYTES)
+}
+
+fn decode_thumbnail_within(png: &[u8], max_raw_bytes: u64) -> Result<DynamicImage, ImageError> {
+    decode_checked(png, max_raw_bytes)
+}
+
+/// Reads only the PNG header first: a small file can expand to gigabytes of pixels.
+/// The decoder allocates in the PNG's native format (16-bit channels take twice the
+/// memory of RGBA8), so the cap uses its real bytes per pixel, never less than RGBA8.
+fn decode_checked(png: &[u8], max_raw_bytes: u64) -> Result<DynamicImage, ImageError> {
+    let decoder = PngDecoder::new(Cursor::new(png)).map_err(ImageError::Decode)?;
+    let (width, height) = decoder.dimensions();
+    let bytes_per_pixel =
+        u64::from(decoder.color_type().bytes_per_pixel()).max(RGBA_BYTES_PER_PIXEL);
+    let fits = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixel_count| pixel_count.checked_mul(bytes_per_pixel))
+        .is_some_and(|raw_bytes| raw_bytes <= max_raw_bytes);
+    if !fits {
+        return Err(ImageError::TooLargeToProcess {
+            width: width as usize,
+            height: height as usize,
+        });
+    }
+    DynamicImage::from_decoder(decoder).map_err(ImageError::Decode)
 }
 
 fn encode_png(pixels: &RgbaImage) -> Result<Vec<u8>, ImageError> {
@@ -398,6 +420,41 @@ mod tests {
     fn decoded_size(png: &[u8]) -> (u32, u32) {
         let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png).unwrap();
         (decoded.width(), decoded.height())
+    }
+
+    #[test]
+    fn sixteen_bit_png_counts_its_real_memory_against_the_cap() {
+        // 4×4 RGBA16 decodes to 128 bytes natively, twice its 64 bytes as RGBA8.
+        let pixels =
+            image::ImageBuffer::<image::Rgba<u16>, _>::from_pixel(4, 4, image::Rgba([1, 2, 3, 4]));
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                pixels
+                    .as_raw()
+                    .iter()
+                    .flat_map(|c| c.to_be_bytes())
+                    .collect::<Vec<u8>>()
+                    .as_slice(),
+                4,
+                4,
+                image::ExtendedColorType::Rgba16,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            decode_png_within(&png, 100),
+            Err(ImageError::TooLargeToProcess { .. })
+        ));
+        assert!(decode_png_within(&png, 128).is_ok());
+    }
+
+    #[test]
+    fn thumbnail_decode_refuses_oversized_dimensions() {
+        let encoded = encode_image(2, 2, vec![9; 16]).unwrap();
+
+        assert!(decode_thumbnail_within(&encoded.thumbnail_png, 15).is_err());
+        assert!(decode_thumbnail_within(&encoded.thumbnail_png, 16).is_ok());
     }
 
     #[test]

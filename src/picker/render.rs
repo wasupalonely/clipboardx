@@ -16,7 +16,7 @@ use super::state::PickerState;
 use crate::domain::content_kind::{ContentKind, parse_hex_color};
 use crate::domain::history::{preview, to_unix_millis};
 use crate::ipc::protocol::WireEntry;
-use crate::storage::image_store::read_thumbnail;
+use crate::storage::image_store::{decode_thumbnail, read_thumbnail};
 
 const HELP: &str = " type to search · ↑/↓ or Ctrl+P/N move · Enter copy · Ctrl+U clear · Esc quit ";
 
@@ -26,17 +26,35 @@ pub(crate) struct ThumbnailCache {
     images_dir: Option<PathBuf>,
     /// Draws images with the best protocol the terminal supports (Kitty, Sixel,
     /// iTerm2), or with unicode half-blocks when it supports none.
-    graphics: Picker,
+    /// Detected lazily, the first time an image is about to be shown: the detection
+    /// query can stall for seconds on terminals that never answer it.
+    graphics: Option<Picker>,
     current: Option<(String, Result<StatefulProtocol, String>)>,
 }
 
 impl ThumbnailCache {
-    pub fn new(images_dir: Option<PathBuf>, graphics: Picker) -> Self {
+    pub fn new(images_dir: Option<PathBuf>) -> Self {
         Self {
             images_dir,
-            graphics,
+            graphics: None,
             current: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_graphics(images_dir: Option<PathBuf>, graphics: Picker) -> Self {
+        Self {
+            graphics: Some(graphics),
+            ..Self::new(images_dir)
+        }
+    }
+
+    pub fn needs_graphics(&self) -> bool {
+        self.graphics.is_none()
+    }
+
+    pub fn set_graphics(&mut self, graphics: Picker) {
+        self.graphics = Some(graphics);
     }
 
     /// The drawable thumbnail of `image_id`, or a short reason it cannot be shown.
@@ -60,9 +78,13 @@ impl ThumbnailCache {
             .ok_or("thumbnail unavailable: data directory unknown")?;
         let png = read_thumbnail(images_dir, image_id)
             .map_err(|read_error| format!("thumbnail unavailable: {read_error}"))?;
-        let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        let decoded = decode_thumbnail(&png)
             .map_err(|decode_error| format!("thumbnail unavailable: {decode_error}"))?;
-        Ok(self.graphics.new_resize_protocol(decoded))
+        let graphics = self
+            .graphics
+            .as_ref()
+            .ok_or("thumbnail unavailable: terminal graphics not detected")?;
+        Ok(graphics.new_resize_protocol(decoded))
     }
 }
 
@@ -324,7 +346,7 @@ mod tests {
     }
 
     fn halfblock_cache(images_dir: Option<std::path::PathBuf>) -> ThumbnailCache {
-        ThumbnailCache::new(images_dir, ratatui_image::picker::Picker::halfblocks())
+        ThumbnailCache::with_graphics(images_dir, ratatui_image::picker::Picker::halfblocks())
     }
 
     fn draw_to_text(state: &PickerState, thumbnails: &mut ThumbnailCache) -> String {
