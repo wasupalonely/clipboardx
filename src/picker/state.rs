@@ -8,6 +8,7 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::domain::content_kind::ContentKind;
+use crate::domain::transform::TextAction;
 use crate::ipc::protocol::WireEntry;
 use crate::keys::{Key, KeyBinding, Modifiers, PickerCommand, PickerKeys};
 
@@ -71,6 +72,20 @@ pub(crate) enum PickerAction {
     TogglePin {
         id: String,
     },
+    /// Copy the entry with this id transformed by `action` and exit; with `paste`,
+    /// also paste it, as `Choose` does.
+    Transform {
+        id: String,
+        action: TextAction,
+        paste: bool,
+    },
+}
+
+/// The actions menu of one entry, open over the list.
+struct ActionsMenu {
+    entry_id: String,
+    actions: Vec<TextAction>,
+    selected: usize,
 }
 
 pub(crate) struct PickerState {
@@ -85,6 +100,7 @@ pub(crate) struct PickerState {
     keys: PickerKeys,
     /// A message for the user (such as why a pin failed), shown until the next key.
     notice: Option<String>,
+    menu: Option<ActionsMenu>,
 }
 
 impl PickerState {
@@ -105,6 +121,7 @@ impl PickerState {
             listed_at: Instant::now(),
             keys,
             notice: None,
+            menu: None,
         };
         state.refilter();
         state
@@ -172,12 +189,42 @@ impl PickerState {
         self.notice = Some(notice);
     }
 
+    /// The open actions menu: its actions and the highlighted one.
+    pub fn menu(&self) -> Option<(&[TextAction], usize)> {
+        let menu = self.menu.as_ref()?;
+        Some((menu.actions.as_slice(), menu.selected))
+    }
+
+    /// Highlights the menu action at `index`, as a mouse click does; past the end it
+    /// is ignored.
+    pub fn menu_select(&mut self, index: usize) {
+        if let Some(menu) = self.menu.as_mut().filter(|menu| index < menu.actions.len()) {
+            menu.selected = index;
+        }
+    }
+
+    /// Applies the highlighted menu action, as the paste or copy-only key would.
+    pub fn apply_selected_action(&self, paste: bool) -> PickerAction {
+        match &self.menu {
+            Some(menu) => PickerAction::Transform {
+                id: menu.entry_id.clone(),
+                action: menu.actions[menu.selected],
+                paste,
+            },
+            None => PickerAction::Continue,
+        }
+    }
+
     /// Configured bindings come first (see `PickerKeys::command_for_pressed`); any other
     /// printable character (without Ctrl) types into the search, and Backspace deletes
     /// from it.
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction {
         self.notice = None;
         let command = binding_of(key).and_then(|binding| self.keys.command_for_pressed(&binding));
+        if self.menu.is_some() {
+            // Inside the menu only its own keys count; typing never reaches the search.
+            return command.map_or(PickerAction::Continue, |command| self.run_in_menu(command));
+        }
         if let Some(command) = command {
             return self.run(command);
         }
@@ -220,7 +267,44 @@ impl PickerState {
                 },
                 None => PickerAction::Continue,
             },
+            PickerCommand::Actions => {
+                self.open_menu();
+                PickerAction::Continue
+            }
         }
+    }
+
+    fn run_in_menu(&mut self, command: PickerCommand) -> PickerAction {
+        let Some(menu) = self.menu.as_mut() else {
+            return PickerAction::Continue;
+        };
+        match command {
+            PickerCommand::Paste => return self.apply_selected_action(true),
+            PickerCommand::CopyOnly => return self.apply_selected_action(false),
+            PickerCommand::Up => menu.selected = menu.selected.saturating_sub(1),
+            PickerCommand::Down => {
+                menu.selected = (menu.selected + 1).min(menu.actions.len() - 1);
+            }
+            PickerCommand::Close | PickerCommand::Actions => self.menu = None,
+            PickerCommand::ClearSearch | PickerCommand::Pin => {}
+        }
+        PickerAction::Continue
+    }
+
+    fn open_menu(&mut self) {
+        let Some(entry) = self.selected_entry() else {
+            return;
+        };
+        let actions = TextAction::offered_for(entry.kind);
+        if actions.is_empty() {
+            self.notice = Some("no actions for this kind of entry".into());
+            return;
+        }
+        self.menu = Some(ActionsMenu {
+            entry_id: entry.id.clone(),
+            actions,
+            selected: 0,
+        });
     }
 
     /// Chooses the highlighted entry, as the paste or copy-only key would; also for
@@ -487,6 +571,105 @@ mod tests {
 
         state.select(7);
         assert_eq!(state.selected_entry().unwrap().preview, "third");
+    }
+
+    fn offered(content: &str) -> Vec<TextAction> {
+        TextAction::offered_for(crate::domain::content_kind::classify(content))
+    }
+
+    #[test]
+    fn tab_opens_the_actions_of_the_selected_entry() {
+        let mut state = picker(&["https://example.com"]);
+
+        assert_eq!(press(&mut state, KeyCode::Tab), PickerAction::Continue);
+        assert_eq!(
+            state.menu(),
+            Some((offered("https://example.com").as_slice(), 0))
+        );
+    }
+
+    #[test]
+    fn the_menu_applies_the_highlighted_action_and_pastes_or_only_copies() {
+        let mut state = picker(&["{\"a\":1}"]);
+        let id = entry_id("{\"a\":1}");
+        press(&mut state, KeyCode::Tab);
+        press(&mut state, KeyCode::Down);
+
+        assert_eq!(
+            press(&mut state, KeyCode::Enter),
+            PickerAction::Transform {
+                id: id.clone(),
+                action: TextAction::JsonMinify,
+                paste: true
+            }
+        );
+        let copy_only = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(
+            copy_only,
+            PickerAction::Transform {
+                id,
+                action: TextAction::JsonMinify,
+                paste: false
+            }
+        );
+    }
+
+    #[test]
+    fn up_and_down_stay_inside_the_menu() {
+        let mut state = picker(&["plain"]);
+        press(&mut state, KeyCode::Tab);
+        press(&mut state, KeyCode::Up);
+        assert_eq!(state.menu().unwrap().1, 0);
+        for _ in 0..20 {
+            press(&mut state, KeyCode::Down);
+        }
+
+        assert_eq!(state.menu().unwrap().1, offered("plain").len() - 1);
+        state.menu_select(1);
+        assert_eq!(state.menu().unwrap().1, 1);
+        state.menu_select(99);
+        assert_eq!(state.menu().unwrap().1, 1);
+    }
+
+    #[test]
+    fn esc_or_tab_in_the_menu_goes_back_to_the_list() {
+        let mut state = picker(&["plain"]);
+        press(&mut state, KeyCode::Tab);
+
+        assert_eq!(press(&mut state, KeyCode::Esc), PickerAction::Continue);
+        assert_eq!(state.menu(), None);
+        press(&mut state, KeyCode::Tab);
+        assert_eq!(press(&mut state, KeyCode::Tab), PickerAction::Continue);
+        assert_eq!(state.menu(), None);
+        assert_eq!(press(&mut state, KeyCode::Esc), PickerAction::Quit);
+    }
+
+    #[test]
+    fn typing_in_the_menu_leaves_the_search_alone() {
+        let mut state = picker(&["plain"]);
+        type_text(&mut state, "pl");
+        press(&mut state, KeyCode::Tab);
+
+        type_text(&mut state, "xyz");
+        press(&mut state, KeyCode::Backspace);
+        press_ctrl(&mut state, 'u');
+
+        assert_eq!(state.query(), "pl");
+    }
+
+    #[test]
+    fn entries_without_actions_explain_why_the_menu_does_not_open() {
+        let mut secret = entry("hunter2");
+        secret.kind = crate::domain::content_kind::ContentKind::Secret;
+        let mut state = PickerState::new(vec![secret]);
+
+        assert_eq!(press(&mut state, KeyCode::Tab), PickerAction::Continue);
+        assert_eq!(state.menu(), None);
+        assert_eq!(state.notice(), Some("no actions for this kind of entry"));
+
+        type_text(&mut state, "zzz");
+        press(&mut state, KeyCode::Tab);
+        assert_eq!(state.menu(), None);
     }
 
     #[test]

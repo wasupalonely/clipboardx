@@ -66,11 +66,34 @@ pub(crate) fn help_line(keys: &PickerKeys) -> String {
         (movement, "move"),
         (key_of(PickerCommand::ClearSearch), "clear"),
         (key_of(PickerCommand::Pin), "pin"),
+        (key_of(PickerCommand::Actions), "actions"),
         (key_of(PickerCommand::Close), "close"),
     ];
+    join_parts(&parts)
+}
+
+/// The keys that work while the actions menu is open.
+pub(crate) fn menu_help_line(keys: &PickerKeys) -> String {
+    let key_of = |command| {
+        keys.first_binding(command)
+            .map(|binding| binding.to_string())
+    };
+    let movement = match (key_of(PickerCommand::Up), key_of(PickerCommand::Down)) {
+        (Some(up), Some(down)) => Some(format!("{up}/{down}")),
+        (single, None) | (None, single) => single,
+    };
+    join_parts(&[
+        (key_of(PickerCommand::Paste), "paste"),
+        (key_of(PickerCommand::CopyOnly), "copy only"),
+        (movement, "move"),
+        (key_of(PickerCommand::Close), "back"),
+    ])
+}
+
+fn join_parts(parts: &[(Option<String>, &str)]) -> String {
     parts
-        .into_iter()
-        .filter_map(|(key, what)| Some(format!("{} {what}", key?)))
+        .iter()
+        .filter_map(|(key, what)| Some(format!("{} {what}", key.as_ref()?)))
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -83,7 +106,7 @@ mod tests {
     fn help_line_lists_the_default_keys() {
         assert_eq!(
             help_line(&PickerKeys::default()),
-            "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Ctrl+T pin · Esc close"
+            "Enter paste · Alt+Enter copy only · Up/Down move · Ctrl+U clear · Ctrl+T pin · Tab actions · Esc close"
         );
     }
 

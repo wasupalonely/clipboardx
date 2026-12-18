@@ -50,7 +50,10 @@ pub fn run() -> ExitCode {
         Ok(entries) if entries.is_empty() => {
             Content::Message("The clipboard history is empty: copy something first.".into())
         }
-        Ok(entries) => Content::History(PickerState::with_keys(entries, config.picker_keys)),
+        Ok(entries) => Content::History(Box::new(PickerState::with_keys(
+            entries,
+            config.picker_keys,
+        ))),
         Err(list_error) => Content::Message(list_error.to_string()),
     };
 

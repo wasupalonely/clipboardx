@@ -197,6 +197,7 @@ struct RawKeys {
     clear_search: Option<OneOrMany>,
     close: Option<OneOrMany>,
     pin: Option<OneOrMany>,
+    actions: Option<OneOrMany>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +243,7 @@ impl RawKeys {
             (PickerCommand::ClearSearch, self.clear_search),
             (PickerCommand::Close, self.close),
             (PickerCommand::Pin, self.pin),
+            (PickerCommand::Actions, self.actions),
         ];
         let texts: Vec<(PickerCommand, Vec<String>)> = configured
             .into_iter()

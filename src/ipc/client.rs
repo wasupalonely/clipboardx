@@ -9,6 +9,7 @@ use super::protocol::{
     IO_TIMEOUT, MAX_RESPONSE_BYTES, Request, Response, WireEntry, decode_png, read_message,
     write_message,
 };
+use crate::domain::transform::TextAction;
 
 /// Sends one request to the daemon and waits for its answer.
 pub(crate) fn send_request(socket: &Path, request: &Request) -> Result<Response, IpcError> {
@@ -71,6 +72,28 @@ pub(crate) fn copy_entry(socket: &Path, id: &str, paste: bool) -> Result<(), Ipc
     }
 }
 
+/// Asks the daemon to put the entry `id`, transformed by `action`, on the clipboard and,
+/// with `paste`, to paste it as `copy_entry` does.
+pub(crate) fn transform_entry(
+    socket: &Path,
+    id: &str,
+    action: TextAction,
+    paste: bool,
+) -> Result<(), IpcError> {
+    let request = Request::Transform {
+        id: id.to_owned(),
+        action,
+        paste,
+    };
+    match send_request(socket, &request)? {
+        Response::Copied => Ok(()),
+        Response::Error { message } => Err(IpcError::Daemon(message)),
+        unexpected => Err(IpcError::Protocol(format!(
+            "expected copied, got {unexpected:?}"
+        ))),
+    }
+}
+
 /// Asks the daemon to pin the entry `id`, or unpin it; returns whether it is pinned now.
 pub(crate) fn toggle_pin(socket: &Path, id: &str) -> Result<bool, IpcError> {
     match send_request(socket, &Request::TogglePin { id: id.to_owned() })? {
@@ -96,6 +119,7 @@ pub(crate) fn fetch_thumbnail(socket: &Path, id: &str) -> Result<Vec<u8>, IpcErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::transform::TextAction;
     use crate::ipc::protocol::tests::wire;
     use crate::ipc::server::tests::{FakeBackend, backend_with, socket_path, spawn_server};
 
@@ -111,6 +135,27 @@ mod tests {
         assert_eq!(entries, vec![wire("first", 0), wire("second", 1)]);
         assert_eq!(*backend.copied.lock().unwrap(), vec!["chosen-id"]);
         assert_eq!(*backend.pastes.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn transform_round_trips_over_the_socket() {
+        let scratch = tempfile::tempdir().unwrap();
+        let socket = socket_path(&scratch);
+        let backend = spawn_server(&socket, backend_with(&["text"]));
+        let id = crate::ipc::protocol::entry_id("text");
+
+        transform_entry(&socket, &id, TextAction::Uppercase, true).unwrap();
+
+        assert_eq!(
+            *backend.transformed.lock().unwrap(),
+            vec![(id, TextAction::Uppercase)]
+        );
+        assert_eq!(*backend.pastes.lock().unwrap(), 1);
+        let missing = transform_entry(&socket, "nope", TextAction::Trim, false).unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            "daemon error: no history entry with that id"
+        );
     }
 
     #[test]

@@ -54,8 +54,13 @@ pub fn run() -> ExitCode {
         }
     };
 
-    let Some(Choice { id, paste }) = chosen else {
-        return ExitCode::SUCCESS;
+    let Choice { id, paste } = match chosen {
+        Outcome::Quit => return ExitCode::SUCCESS,
+        Outcome::Transformed => {
+            eprintln!("copied to clipboard");
+            return ExitCode::SUCCESS;
+        }
+        Outcome::Chosen(choice) => choice,
     };
     match client::copy_entry(&socket, &id, paste) {
         Ok(()) => {
@@ -110,13 +115,22 @@ struct Choice {
     paste: bool,
 }
 
-/// Returns the user's choice, or `None` if the user quit.
+/// How the picker ended.
+enum Outcome {
+    Quit,
+    /// Copied (and maybe pasted) after the terminal is restored.
+    Chosen(Choice),
+    /// A transformed entry is already on the clipboard.
+    Transformed,
+}
+
+/// Runs the picker until the user picks an entry, applies an action or quits.
 fn event_loop(
     terminal: &mut DefaultTerminal,
     socket: &Path,
     state: &mut PickerState,
     thumbnails: &mut ThumbnailCache,
-) -> io::Result<Option<Choice>> {
+) -> io::Result<Outcome> {
     loop {
         // Outside `draw`: the query writes escape codes and reads the reply from stdin.
         if thumbnails.needs_graphics() && state.selected_image_entry_id().is_some() {
@@ -137,8 +151,18 @@ fn event_loop(
         }
         match state.handle_key(key) {
             PickerAction::Continue => {}
-            PickerAction::Quit => return Ok(None),
-            PickerAction::Choose { id, paste } => return Ok(Some(Choice { id, paste })),
+            PickerAction::Quit => return Ok(Outcome::Quit),
+            PickerAction::Choose { id, paste } => {
+                return Ok(Outcome::Chosen(Choice { id, paste }));
+            }
+            // Sent from inside the picker so a failure is shown here, and the user can
+            // pick another action, instead of after the picker is gone.
+            PickerAction::Transform { id, action, paste } => {
+                match client::transform_entry(socket, &id, action, paste) {
+                    Ok(()) => return Ok(Outcome::Transformed),
+                    Err(transform_error) => state.set_notice(transform_error.to_string()),
+                }
+            }
             PickerAction::TogglePin { id } => {
                 if let Err(pin_error) = toggle_pin_and_relist(socket, state, &id) {
                     state.set_notice(pin_error.to_string());

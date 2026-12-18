@@ -71,6 +71,9 @@ clear_search = "Ctrl+U"
 close = ["Esc", "Ctrl+C"]
 # Pin the selected entry, or unpin it. Pinned entries are listed first and kept.
 pin = "Ctrl+T"
+# Open the actions menu of the selected entry (cURL, JSON, base64, case, trim).
+# In the menu, the paste and copy-only keys apply the action; close goes back.
+actions = "Tab"
 
 [appearance]
 # The look of the picker window (the terminal picker uses your terminal's colors).

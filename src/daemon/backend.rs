@@ -7,7 +7,8 @@ use std::time::SystemTime;
 use arboard::{Clipboard, ImageData};
 
 use super::{SharedRecorder, lock_recorder};
-use crate::domain::history::{EntryContent, ImageInfo};
+use crate::domain::history::{ClipboardEntry, EntryContent, ImageInfo};
+use crate::domain::transform::TextAction;
 use crate::ipc::protocol::{WireEntry, content_id, wire_entry};
 use crate::ipc::server::DaemonBackend;
 use crate::storage::image_store::{DecodedImage, ImageStore, decode_png};
@@ -49,6 +50,19 @@ impl DaemonBackend for HistoryBackend {
 
     fn paste_into_previous_window(&self) -> Result<(), String> {
         super::paste::schedule_paste()
+    }
+
+    fn transform(&self, id: &str, action: TextAction) -> Result<(), String> {
+        let entry = lock_recorder(&self.recorder)
+            .history()
+            .iter()
+            .find(|entry| content_id(&entry.content) == id)
+            .cloned()
+            .ok_or("no history entry with that id; it may have been removed")?;
+        // Computed before touching the clipboard, so a failure leaves it as it was. The
+        // watcher then records the result as a new entry, like any other copy.
+        let text = transformed_text(&entry, action)?;
+        self.set_clipboard(|clipboard| clipboard.set_text(text))
     }
 
     fn toggle_pin(&self, id: &str) -> Result<bool, String> {
@@ -100,6 +114,16 @@ impl HistoryBackend {
     }
 }
 
+/// The text of `entry` transformed by `action`. Secrets are refused so their text never
+/// lands on the clipboard in another form.
+fn transformed_text(entry: &ClipboardEntry, action: TextAction) -> Result<String, String> {
+    match &entry.content {
+        EntryContent::Text(_) if entry.is_secret() => Err("secrets have no actions".into()),
+        EntryContent::Text(text) => action.apply(text),
+        EntryContent::Image(_) => Err("images have no actions".into()),
+    }
+}
+
 /// Reads, decrypts and decodes the stored full-resolution PNG of `image`.
 fn load_image_pixels(images: &ImageStore, image: &ImageInfo) -> Result<DecodedImage, String> {
     let png = images
@@ -128,6 +152,45 @@ mod tests {
     use super::*;
     use crate::storage::image_store::encode_image;
     use crate::storage::image_store::tests::test_cipher;
+
+    #[test]
+    fn text_entries_are_transformed() {
+        let entry = ClipboardEntry::new("  x  ".into(), SystemTime::now());
+
+        assert_eq!(
+            transformed_text(&entry, TextAction::Trim),
+            Ok("x".to_owned())
+        );
+        assert_eq!(
+            transformed_text(&entry, TextAction::JsonPretty)
+                .map_err(|error| error.starts_with("not valid JSON")),
+            Err(true)
+        );
+    }
+
+    #[test]
+    fn secrets_and_images_are_refused() {
+        let mut secret = ClipboardEntry::new("hunter2".into(), SystemTime::now());
+        secret.expires_at = Some(SystemTime::now());
+        let image = ClipboardEntry::new(
+            EntryContent::Image(ImageInfo {
+                id: "ab".repeat(32),
+                width: 1,
+                height: 1,
+                png_bytes: 1,
+            }),
+            SystemTime::now(),
+        );
+
+        assert_eq!(
+            transformed_text(&secret, TextAction::Uppercase),
+            Err("secrets have no actions".to_owned())
+        );
+        assert_eq!(
+            transformed_text(&image, TextAction::Uppercase),
+            Err("images have no actions".to_owned())
+        );
+    }
 
     #[test]
     fn stored_image_loads_back_to_its_original_pixels() {
