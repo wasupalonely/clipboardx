@@ -123,6 +123,34 @@ Created on first run at `~/.config/clipboardx/config.toml`:
 Values outside the allowed range are adjusted to the nearest limit with a warning.
 A misspelled setting stops the daemon with an error pointing at the line.
 
+### Appearance
+
+The `[appearance]` section sets the look of the picker window; nothing is read from
+any terminal's configuration:
+
+```toml
+[appearance]
+theme = "terminal"        # dark (default), light or terminal
+font = "JetBrains Mono"   # an installed family, or a file such as "~/fonts/Iosevka.ttf"
+font_size = 15            # 8 to 40
+monospace = true          # optional; the terminal theme already is
+width = 720               # pixels, 320 to 3000
+height = 460              # pixels, 200 to 2000
+
+[appearance.colors]       # each optional, #rrggbb or #rgb
+background = "#0c0c0c"
+text = "#d0d0d0"
+muted = "#808080"         # ages, counts and the help line
+accent = "#ffaf00"        # the search text
+selection = "#1f3a1f"     # the highlighted row
+border = "#303030"
+```
+
+Font families are looked up with fontconfig (`fc-match`). A font that is not installed
+or cannot be read is reported in the window, which then uses the built-in font. An
+unknown theme or a malformed color stops the daemon with an error naming the setting;
+the pickers still open with the default look and say why.
+
 ### Keys
 
 `open_picker` is the global hotkey that opens the picker window (default

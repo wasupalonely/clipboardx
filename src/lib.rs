@@ -1,3 +1,4 @@
+pub(crate) mod appearance;
 pub(crate) mod config;
 pub mod daemon;
 pub(crate) mod domain;

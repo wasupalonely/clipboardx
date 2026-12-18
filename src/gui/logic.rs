@@ -112,6 +112,10 @@ pub(crate) fn scroll_to_show_row(
 ) -> f32 {
     let row_top = row as f32 * row_height;
     let row_bottom = row_top + row_height;
+    if view_height <= 0.0 {
+        // Not measured yet (first frame): nothing is known to fit, so show it at the top.
+        return row_top;
+    }
     if row_top < offset {
         row_top
     } else if row_bottom > offset + view_height {
@@ -213,6 +217,13 @@ mod tests {
                 KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
             ]
         );
+    }
+
+    #[test]
+    fn before_the_list_is_measured_the_selected_row_goes_to_the_top() {
+        // The first frame has no view height yet; scrolling "to fit" would hide row 0.
+        assert_eq!(scroll_to_show_row(0, 29.0, 0.0, 0.0), 0.0);
+        assert_eq!(scroll_to_show_row(3, 29.0, 0.0, 0.0), 87.0);
     }
 
     #[test]

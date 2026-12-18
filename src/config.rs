@@ -13,6 +13,9 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+#[cfg(test)]
+use crate::appearance::Rgb;
+use crate::appearance::{Appearance, Palette, Theme, parse_color};
 use crate::keys::{
     InvalidSetting, KeyBinding, PickerCommand, PickerKeys, check_global_binding, parse_binding,
 };
@@ -25,6 +28,9 @@ pub(crate) const MAX_ENTRY_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=10_240;
 pub(crate) const MAX_IMAGE_SIZE_KB_RANGE: RangeInclusive<u64> = 1..=51_200;
 pub(crate) const WATCH_INTERVAL_MS_RANGE: RangeInclusive<u64> = 50..=2_000;
 pub(crate) const SECRET_TTL_SECONDS_RANGE: RangeInclusive<u64> = 5..=600;
+pub(crate) const FONT_SIZE_RANGE: RangeInclusive<u64> = 8..=40;
+pub(crate) const WINDOW_WIDTH_RANGE: RangeInclusive<u64> = 320..=3_000;
+pub(crate) const WINDOW_HEIGHT_RANGE: RangeInclusive<u64> = 200..=2_000;
 
 const DEFAULT_MAX_ENTRIES: u64 = 100;
 const DEFAULT_MAX_ENTRY_SIZE_KB: u64 = 1_024;
@@ -41,6 +47,8 @@ pub(crate) struct Config {
     /// The global hotkey the daemon registers to open the picker window; `None` when
     /// the user turned it off.
     pub open_picker: Option<KeyBinding>,
+    /// The look of the picker window.
+    pub appearance: Appearance,
     pub max_entries: usize,
     pub max_entry_bytes: usize,
     pub max_image_bytes: usize,
@@ -171,6 +179,7 @@ struct RawConfig {
     history: RawHistory,
     daemon: RawDaemon,
     secrets: RawSecrets,
+    appearance: RawAppearance,
 }
 
 /// Each picker command takes one binding or a list; a missing one keeps its default.
@@ -283,12 +292,107 @@ impl Default for RawSecrets {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawAppearance {
+    theme: String,
+    /// A font family name or a font file; empty uses the built-in fonts.
+    font: String,
+    font_size: u64,
+    /// Missing means what the theme says.
+    monospace: Option<bool>,
+    width: u64,
+    height: u64,
+    colors: RawColors,
+}
+
+impl Default for RawAppearance {
+    fn default() -> Self {
+        Self {
+            theme: "dark".into(),
+            font: String::new(),
+            font_size: 14,
+            monospace: None,
+            width: 640,
+            height: 420,
+            colors: RawColors::default(),
+        }
+    }
+}
+
+/// Each color replaces the theme's own; missing ones keep it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawColors {
+    background: Option<String>,
+    text: Option<String>,
+    muted: Option<String>,
+    accent: Option<String>,
+    selection: Option<String>,
+    border: Option<String>,
+}
+
+impl RawColors {
+    fn over(&self, mut palette: Palette) -> Result<Palette, InvalidSetting> {
+        let overrides = [
+            ("background", &self.background, &mut palette.background),
+            ("text", &self.text, &mut palette.text),
+            ("muted", &self.muted, &mut palette.muted),
+            ("accent", &self.accent, &mut palette.accent),
+            ("selection", &self.selection, &mut palette.selection),
+            ("border", &self.border, &mut palette.border),
+        ];
+        for (name, requested, color) in overrides {
+            if let Some(text) = requested {
+                *color = parse_color(text).map_err(|message| InvalidSetting {
+                    setting: format!("appearance.colors.{name}"),
+                    message,
+                })?;
+            }
+        }
+        Ok(palette)
+    }
+}
+
+impl RawAppearance {
+    fn resolve(self, warnings: &mut Vec<ConfigWarning>) -> Result<Appearance, InvalidSetting> {
+        let theme = Theme::parse(&self.theme).ok_or_else(|| InvalidSetting {
+            setting: "appearance.theme".into(),
+            message: format!("unknown theme `{}`; use {}", self.theme, Theme::NAMES),
+        })?;
+        let font = Some(self.font.trim().to_owned()).filter(|font| !font.is_empty());
+        Ok(Appearance {
+            theme,
+            palette: self.colors.over(theme.palette())?,
+            font,
+            font_size: clamp_setting(
+                "appearance.font_size",
+                self.font_size,
+                FONT_SIZE_RANGE,
+                warnings,
+            ),
+            monospace: self.monospace.unwrap_or(theme.monospace()),
+            width: clamp_setting("appearance.width", self.width, WINDOW_WIDTH_RANGE, warnings),
+            height: clamp_setting(
+                "appearance.height",
+                self.height,
+                WINDOW_HEIGHT_RANGE,
+                warnings,
+            ),
+        })
+    }
+}
+
 /// Parses config text, applying defaults for missing keys and clamping out-of-range values.
 pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
     let raw: RawConfig = toml::from_str(toml_text).map_err(ParseError::Toml)?;
     let mut warnings = Vec::new();
     let open_picker = raw.keys.open_picker().map_err(ParseError::Invalid)?;
     let picker_keys = raw.keys.picker_keys().map_err(ParseError::Invalid)?;
+    let appearance = raw
+        .appearance
+        .resolve(&mut warnings)
+        .map_err(ParseError::Invalid)?;
 
     let max_entries = clamp_setting(
         "history.max_entries",
@@ -325,6 +429,7 @@ pub(crate) fn parse(toml_text: &str) -> Result<LoadedConfig, ParseError> {
     let config = Config {
         picker_keys,
         open_picker,
+        appearance,
         max_entries: to_usize(max_entries),
         max_entry_bytes: to_usize(max_entry_size_kb * 1_024),
         max_image_bytes: to_usize(max_image_size_kb * 1_024),
@@ -414,10 +519,23 @@ mod tests {
 
     use crate::keys::{PickerCommand, parse_binding};
 
+    fn default_appearance() -> Appearance {
+        Appearance {
+            theme: Theme::Dark,
+            palette: Theme::Dark.palette(),
+            font: None,
+            font_size: 14,
+            monospace: false,
+            width: 640,
+            height: 420,
+        }
+    }
+
     fn defaults() -> Config {
         Config {
             picker_keys: PickerKeys::default(),
             open_picker: parse_binding("Super+Shift+V").ok(),
+            appearance: default_appearance(),
             max_entries: 100,
             max_entry_bytes: 1_024 * 1_024,
             max_image_bytes: 5_120 * 1_024,
@@ -501,6 +619,7 @@ mod tests {
             Config {
                 picker_keys: PickerKeys::default(),
                 open_picker: parse_binding("Super+Shift+V").ok(),
+                appearance: default_appearance(),
                 max_entries: 500,
                 max_entry_bytes: 64 * 1_024,
                 max_image_bytes: 5_120 * 1_024,
@@ -629,6 +748,79 @@ mod tests {
         assert_eq!(
             typing.to_string(),
             "keys.open_picker: `Shift+V` would be taken from every program; add Ctrl, Alt or Super"
+        );
+    }
+
+    #[test]
+    fn appearance_defaults_to_the_dark_theme_and_built_in_font() {
+        let appearance = parse("").unwrap().config.appearance;
+
+        assert_eq!(appearance.theme, Theme::Dark);
+        assert_eq!(appearance.palette, Theme::Dark.palette());
+        assert_eq!(appearance.font, None);
+        assert_eq!(appearance.font_size, 14);
+        assert!(!appearance.monospace);
+        assert_eq!((appearance.width, appearance.height), (640, 420));
+    }
+
+    #[test]
+    fn appearance_theme_colors_and_font_can_be_changed() {
+        let loaded = parse(
+            "[appearance]\ntheme = \"Terminal\"\nfont = \"JetBrains Mono\"\nfont_size = 16\nwidth = 800\n\n[appearance.colors]\naccent = \"#ff8800\"\n",
+        )
+        .unwrap();
+        let appearance = loaded.config.appearance;
+
+        assert_eq!(appearance.theme, Theme::Terminal);
+        assert!(appearance.monospace, "the terminal theme is monospaced");
+        assert_eq!(appearance.palette.accent, Rgb(0xff, 0x88, 0x00));
+        assert_eq!(
+            appearance.palette.background,
+            Theme::Terminal.palette().background
+        );
+        assert_eq!(appearance.font.as_deref(), Some("JetBrains Mono"));
+        assert_eq!((appearance.font_size, appearance.width), (16, 800));
+        assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn monospace_setting_overrides_the_theme() {
+        let appearance = parse("[appearance]\ntheme = \"terminal\"\nmonospace = false\n")
+            .unwrap()
+            .config
+            .appearance;
+
+        assert!(!appearance.monospace);
+    }
+
+    #[test]
+    fn appearance_sizes_out_of_range_are_clamped_with_a_warning() {
+        let loaded = parse("[appearance]\nfont_size = 200\nheight = 10\n").unwrap();
+
+        assert_eq!(loaded.config.appearance.font_size, 40);
+        assert_eq!(loaded.config.appearance.height, 200);
+        assert_eq!(loaded.warnings.len(), 2);
+    }
+
+    #[test]
+    fn invalid_appearance_values_name_the_setting() {
+        let theme = parse("[appearance]\ntheme = \"solarized\"\n").unwrap_err();
+        let color = parse("[appearance.colors]\nselection = \"blue\"\n").unwrap_err();
+        let unknown_color = parse("[appearance.colors]\nforeground = \"#fff\"\n").unwrap_err();
+
+        assert_eq!(
+            theme.to_string(),
+            "appearance.theme: unknown theme `solarized`; use dark, light or terminal"
+        );
+        assert_eq!(
+            color.to_string(),
+            "appearance.colors.selection: `blue` is not a color; use #rrggbb or #rgb"
+        );
+        assert!(
+            unknown_color
+                .to_string()
+                .contains("unknown field `foreground`"),
+            "{unknown_color}"
         );
     }
 

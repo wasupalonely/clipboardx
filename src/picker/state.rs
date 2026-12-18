@@ -182,8 +182,8 @@ impl PickerState {
 
     fn run(&mut self, command: PickerCommand) -> PickerAction {
         match command {
-            PickerCommand::Paste => self.choose(true),
-            PickerCommand::CopyOnly => self.choose(false),
+            PickerCommand::Paste => self.choose_selected(true),
+            PickerCommand::CopyOnly => self.choose_selected(false),
             PickerCommand::Close => PickerAction::Quit,
             PickerCommand::Up => {
                 self.move_selection_up();
@@ -200,7 +200,9 @@ impl PickerState {
         }
     }
 
-    fn choose(&self, paste: bool) -> PickerAction {
+    /// Chooses the highlighted entry, as the paste or copy-only key would; also for
+    /// a double click, which must not depend on how those keys are bound.
+    pub fn choose_selected(&self, paste: bool) -> PickerAction {
         match self.selected_entry() {
             Some(entry) => PickerAction::Choose {
                 id: entry.id.clone(),
@@ -446,6 +448,23 @@ mod tests {
 
         state.select(7);
         assert_eq!(state.selected_entry().unwrap().preview, "third");
+    }
+
+    #[test]
+    fn choosing_the_selection_directly_ignores_the_key_map() {
+        // A double click chooses whatever keys.paste is bound to.
+        let keys = custom_keys(&[(PickerCommand::Paste, &["Tab"])]);
+        let mut state = PickerState::with_keys(["first", "second"].map(entry).to_vec(), keys);
+        state.select(1);
+
+        assert_eq!(state.choose_selected(true), pasted(entry_id("second")));
+        assert_eq!(
+            state.choose_selected(false),
+            PickerAction::Choose {
+                id: entry_id("second"),
+                paste: false
+            }
+        );
     }
 
     fn custom_keys(settings: &[(PickerCommand, &[&str])]) -> PickerKeys {
